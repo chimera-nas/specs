@@ -48,7 +48,10 @@
     "G4-setattr-share-denied",
     "G4-exchange-id-no-confirmed-r",
     "G4-bindconn-direction-accepted",
-    "G4-seek-at-eof-not-nxio"
+    "G4-seek-at-eof-not-nxio",
+    // Reached only by the testStateidRegression scenario: no batch of this
+    // cell draws TEST_STATEID from a walk.
+    "G4-test-stateid-any-client"
   ],
 
   // Not deviations.  holeTracking is the same tolerance chimera's

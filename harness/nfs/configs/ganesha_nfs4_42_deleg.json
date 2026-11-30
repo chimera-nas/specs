@@ -38,7 +38,9 @@
     // two of its traces, and ganesha answers without EXCHGID4_FLAG_CONFIRMED_R
     // here as everywhere else.
     "G4-bindconn-direction-accepted",
-    "G4-seek-at-eof-not-nxio"
+    "G4-seek-at-eof-not-nxio",
+    // no scenarios here, and no walk of this cell sends TEST_STATEID.
+    "G4-test-stateid-any-client"
   ],
 
   "tolerances": {

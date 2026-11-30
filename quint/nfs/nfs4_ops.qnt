@@ -2119,6 +2119,11 @@ module nfs4ops {
     // live stateid of this client whose seqid is behind the current one is
     // NFS4ERR_OLD_STATEID.
     //
+    // G4-test-stateid-any-client: NFS-Ganesha looks the stateid up without
+    // regard to the client asking and reports on another client's live
+    // stateid as it would on one of the session's own.  With the deviation on
+    // the ownership check is skipped and the seqid alone decides.
+    //
     // "There is no check for the type of stateid object": the kind the
     // request labels the stateid with is ignored, and the table it really
     // sits in decides.  (The harness sends the same wire stateid whatever the
@@ -2137,7 +2142,8 @@ module nfs4ops {
                 if (not(sidLiveAny(a.sdb, r.sid))) E_BAD_STATEID
                 else {
                     val k = sidKindOf(a.sdb, r.sid)
-                    if (sidClientOf(a.sdb, r.sid, k) != a.seqClient)
+                    if (sidClientOf(a.sdb, r.sid, k) != a.seqClient and
+                        not(hasDev(a.caps, "G4-test-stateid-any-client")))
                         E_BAD_STATEID
                     else match checkSid(a.sdb, r.sid, k, r.argSeq) {
                         | SidOk => OK
@@ -2145,6 +2151,17 @@ module nfs4ops {
                         | SidBad => E_BAD_STATEID
                     }
                 }
+        }
+
+    // Whether the selector names a live stateid of a client other than the
+    // session's: the one shape G4-test-stateid-any-client answers differently.
+    pure def tsForeign(a: Acc, s: SidSel): bool =
+        match s {
+            | SelRef(r) =>
+                sidLiveAny(a.sdb, r.sid) and
+                sidClientOf(a.sdb, r.sid, sidKindOf(a.sdb, r.sid)) !=
+                    a.seqClient
+            | _ => false
         }
 
     // TEST_STATEID (RFC 8881 18.48): report, for each stateid in the request,
@@ -2160,10 +2177,14 @@ module nfs4ops {
         // same guard opReclaimComplete has.
         else if (a.seqClient == -1)
             emit(a, STestStateid({ st: E_OP_NOT_IN_SESSION, codes: [] }))
-        else
-            emit(a, STestStateid({ st: OK,
-                                   codes: sels.foldl([], (acc, s) =>
-                                              acc.append(testOne(a, s))) }))
+        else {
+            val dev = hasDev(a.caps, "G4-test-stateid-any-client") and
+                      sels.foldl(false, (hit, s) => hit or tsForeign(a, s))
+            emit(if (dev) hitDev(a, "G4-test-stateid-any-client") else a,
+                 STestStateid({ st: OK,
+                                codes: sels.foldl([], (acc, s) =>
+                                           acc.append(testOne(a, s))) }))
+        }
 
     // ------------------------------------------------------------------
     // OPEN family
