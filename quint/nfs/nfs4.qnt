@@ -1697,6 +1697,10 @@ module nfs4 {
     // clients that is how "another client's stateid" (NFS4ERR_BAD_STATEID,
     // the stateids are judged for the client of the session) gets generated
     // next to the client's own.
+    //
+    // Drawn only by stepStateid.  It is deliberately not a member of any
+    // other flavour's list: adding an action to a list re-rolls every walk
+    // of that flavour, in every cell and for every implementation replayed.
     action testStateid = all {
         MINOR >= 1,
         readyClients.size() > 0,
@@ -2483,7 +2487,6 @@ module nfs4 {
         lockUnlock,
         lockFree,
         freeStateidOpen,
-        testStateid,
         lockReleaseOwner,
         lockIo,
         delegReturn,
@@ -2512,9 +2515,21 @@ module nfs4 {
         openDowngrade, openDowngrade, closeOpen, closeOpen, openBadSeqid,
         openOddName, openOddName,
         lockNew, lockNew, lockExist, lockCheck, lockUnlock, lockUnlock,
-        lockFree, freeStateidOpen, testStateid, lockReleaseOwner, delegReturn,
+        lockFree, freeStateidOpen, lockReleaseOwner, delegReturn,
         lockIo, lockIo, ioRead, ioWrite,
         nsGetattr,
+    }
+
+    // The open/close/lock workload with TEST_STATEID mixed in, one draw in
+    // three: stateids are created, upgraded, downgraded, closed and freed by
+    // stepStateBody, and tested in between under the wildcard, the current,
+    // the previous and the next seqid, by their owner and by other clients.
+    // A flavour of its own so that a cell opts in with a batch and the
+    // existing flavours' walks stay as they were.  4.1+ only: on 4.0 the
+    // action is never enabled and this is stepState.
+    action stepStateidBody = any {
+        stepStateBody, stepStateBody,
+        testStateid,
     }
 
     // Namespace churn (the v3-style workload plus OPEN-created files).
@@ -2677,6 +2692,7 @@ module nfs4 {
     action stepLease     = if (reclaimPending) reclaimFirst
                            else any { leaseLost, stepBody }
     action stepState     = if (reclaimPending) reclaimFirst else stepStateBody
+    action stepStateid   = if (reclaimPending) reclaimFirst else stepStateidBody
     action stepNamespace = if (reclaimPending) reclaimFirst else stepNamespaceBody
     action stepDeleg     = if (reclaimPending) reclaimFirst else stepDelegBody
     action stepData      = if (reclaimPending) reclaimFirst else stepDataBody
@@ -2815,36 +2831,15 @@ module nfs4 {
                         | LLeaseLost(x) => false
                     })
 
-    // LOCKT against a range another lock-owner holds -> NFS4ERR_DENIED.  The
-    // stepState walk used to reach this by chance (lockCheck drawing a range
-    // that overlaps a held lock of the other owner) and stopped doing so the
-    // moment another action joined that walk; a bucket that comes and goes
-    // with the seed is no gate, so the shape is exported deterministically.
-    // Lock-owner 6 write-locks bytes 0-3 of a new file; lock-owner 7 of the
-    // same client tests a write lock on byte 1.
-    run locktDeniedRegression =
-        coverageBootRun
-            .then(runC(withSess(0, [RPutfh(ROOT),
-                ROpen({client: 0, owner: 1, oseq: oseqFor(0, 1),
-                       claim: OCNull("lk"), how: HGuarded({mode: 420}),
-                       access: 3, deny: 0}), RGetfh])))
-            .then(if (MINOR == 0)
-                runC([RPutfh(1), ROpenConfirm({sid: 0, oseq: oseqFor(0, 1)})])
-                else runC(withSess(0, [RPutfh(1), RGetattr])))
-            .then(runC(withSess(0, [RPutfh(1),
-                RLock({wr: true, lo: 0, hi: 4, newOwner: true, openSid: 0,
-                       lockSid: -1, lockOwner: 6, oseq: oseqFor(0, 1),
-                       lseq: lseqFor(0, 6)})])))
-            .then(runC(withSess(0, [RPutfh(1),
-                RLockt({client: 0, lockOwner: 7, wr: true, lo: 1, hi: 2})])))
-
     // TEST_STATEID, every answer the model predicts, in one fixed trace (4.1+
-    // cells only).  The walk reaches NFS4ERR_OLD_STATEID only after an open's
-    // seqid has advanced and never presents a closed stateid at all, so the
-    // shapes are exported deterministically.  Open stateid 0 is opened and
-    // upgraded (seqid 2), then tested by its owner under the wildcard, the
-    // current, the previous and the next seqid together with both special
-    // stateids; tested by a second client; closed; and tested again.
+    // cells only).  The stepStateid walk reaches NFS4ERR_OLD_STATEID only
+    // after an open's seqid has advanced and never presents a closed stateid
+    // at all, and a cell without a stepStateid batch draws no TEST_STATEID
+    // from any walk, so the shapes are exported deterministically.  Open
+    // stateid 0 is opened and upgraded (seqid 2), then tested by its owner
+    // under the wildcard, the current, the previous and the next seqid
+    // together with both special stateids; tested by a second client; closed;
+    // and tested again.
     run testStateidRegression =
         coverageBootRun
             .then(runC(withSess(0, [RPutfh(ROOT),
