@@ -407,6 +407,79 @@ class StaleStateidSeqidOnTheWire(unittest.TestCase):
         self.assertEqual(r.resolve_sel(sel), (1, self.OTHER))
 
 
+class TestStateid(unittest.TestCase):
+    """TEST_STATEID carries a list of stateids and answers one status per
+    stateid inside a reply whose own status is NFS4_OK (RFC 8881 18.48).
+    The request must send each selector as any other op would -- the special
+    stateids as themselves, a SelRef at the model's distance from the current
+    seqid -- and the comparison must be on the per-stateid array, because the
+    operation status alone says nothing."""
+
+    OTHER = b"t" * 12
+
+    def replayer(self):
+        return make_replayer(sid_seq={0: 2}, sid_mseq={0: 2},
+                             sid_other={0: self.OTHER})
+
+    @staticmethod
+    def ref(arg_seq):
+        return {"tag": "SelRef",
+                "value": {"sid": 0, "argSeq": arg_seq,
+                          "kind": {"tag": "KOpen", "value": ()}}}
+
+    def test_each_selector_goes_out_as_its_own_stateid(self):
+        wire = self.replayer().encode_op(
+            {"tag": "RTestStateid",
+             "value": [{"tag": "SelAnon", "value": ()},
+                       {"tag": "SelBypass", "value": ()},
+                       self.ref(0), self.ref(2), self.ref(1), self.ref(3)]})
+        u = r4.c4.Unpacker(wire)
+        self.assertEqual(u.uint32(), r4.c4.OP_TEST_STATEID)
+        self.assertEqual(u.uint32(), 6)
+        sids = [(u.uint32(), u.opaque_fixed(12)) for _ in range(6)]
+        u.done()
+        self.assertEqual(sids, [r4.c4.ANON_STATEID, r4.c4.BYPASS_STATEID,
+                                (2, self.OTHER), (2, self.OTHER),
+                                (1, self.OTHER), (3, self.OTHER)])
+
+    def test_an_empty_list_is_an_empty_array(self):
+        wire = self.replayer().encode_op({"tag": "RTestStateid", "value": []})
+        self.assertEqual(wire, struct.pack(">II", r4.c4.OP_TEST_STATEID, 0))
+
+    def test_the_reply_decodes_one_code_per_stateid_in_order(self):
+        codes = [NFS4_OK, NFS4ERR_OLD_STATEID, NFS4ERR_BAD_STATEID]
+        u = r4.c4.Unpacker(struct.pack(">IIII", len(codes), *codes))
+        self.assertEqual(r4.c4.DECODERS[r4.c4.OP_TEST_STATEID](u, NFS4_OK),
+                         {"codes": codes})
+        u.done()
+
+    def test_a_refused_reply_has_no_body(self):
+        u = r4.c4.Unpacker(b"")
+        self.assertEqual(
+            r4.c4.DECODERS[r4.c4.OP_TEST_STATEID](u, NFS4ERR_BAD_STATEID), {})
+
+    def check(self, want, got):
+        mism = []
+        self.replayer().check_result(
+            {"tag": "STestStateid", "value": {"st": NFS4_OK, "codes": want}},
+            {"status": NFS4_OK, "codes": got}, {}, mism, None)
+        return mism
+
+    def test_matching_codes_are_no_finding(self):
+        codes = [NFS4_OK, NFS4ERR_OLD_STATEID, NFS4ERR_BAD_STATEID]
+        self.assertEqual(self.check(codes, list(codes)), [])
+
+    def test_a_differing_code_is_a_finding(self):
+        # A server that does not compare the seqid answers OK for the stale
+        # one; the operation status still matches, so only the array shows it.
+        mism = self.check([NFS4_OK, NFS4ERR_OLD_STATEID], [NFS4_OK, NFS4_OK])
+        self.assertEqual(len(mism), 1)
+        self.assertEqual((mism[0].op, mism[0].kind), ("STestStateid", "codes"))
+
+    def test_a_short_array_is_a_finding(self):
+        self.assertEqual(len(self.check([NFS4_OK, NFS4_OK], [NFS4_OK])), 1)
+
+
 class KN11Scope(unittest.TestCase):
     """KN-11 forgives READ and WRITE status-only; a LOCK one side granted and
     the other refused parts the lock table, so that arm stops the trace."""

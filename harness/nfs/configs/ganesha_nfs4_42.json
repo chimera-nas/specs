@@ -4,7 +4,8 @@
   "traceStem": "ganesha42",
   "scenarios": [{"run": "openExclusiveOverDirRegression", "flavor": "step"},
                 {"run": "compoundTagTooLongRegression", "flavor": "step"},
-                {"run": "exclusiveCreateAttrsetRegression", "flavor": "step"}],
+                {"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
+                {"run": "testStateidRegression", "flavor": "stepState"}],
 
   // xattr, readPlus and writeSame were asserted here because this cell mirrors
   // chimera's nfs4_memfs42 -- but a feature knob describes the SERVER, not the

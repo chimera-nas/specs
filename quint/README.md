@@ -179,7 +179,7 @@ Minor versions 0, 1 and 2, selected by the `MINOR` constant.
 * NFSv4.0 client state: SETCLIENTID, open and lock owner sequence ids,
   OPEN_CONFIRM, RENEW, and lease loss as an explicit event
 * NFSv4.1 sessions: EXCHANGE_ID, CREATE_SESSION, the SEQUENCE slot discipline,
-  RECLAIM_COMPLETE and the grace gate, FREE_STATEID
+  RECLAIM_COMPLETE and the grace gate, FREE_STATEID, TEST_STATEID
 * OPEN in its create modes with share access and deny, OPEN_DOWNGRADE, CLOSE
 * byte-range locks
 * read and write delegations, and the recall a conflicting request causes

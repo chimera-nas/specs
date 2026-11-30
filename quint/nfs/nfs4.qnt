@@ -1661,6 +1661,55 @@ module nfs4 {
         },
     }
 
+    // Live stateids TEST_STATEID may be asked about.  A delegation under
+    // recall is left out: the server revokes it at the recall deadline, after
+    // which the answer is NFS4ERR_DELEG_REVOKED, and the model does not track
+    // that deadline.
+    def tsLiveSids: Set[Sid] =
+        usableOpens.union(usableLocks)
+            .union(usableDelegs.filter(s => not(sdb.delegs.get(s).recalled)))
+            .union(usableLayouts)
+
+    // One of those stateids as TEST_STATEID will be handed it.  pick chooses
+    // the seqid: 0 the wildcard, 1 the current one, 2 the one before it
+    // (NFS4ERR_OLD_STATEID, once the seqid has advanced), 3 the one after it
+    // (NFS4ERR_BAD_STATEID).  A layout stateid is always presented with its
+    // current seqid: zero is not a seqid a layout stateid may carry (RFC 8881
+    // 12.5.3), and a layout's earlier seqids have rules of their own.
+    def tsSel(s: Sid, pick: int): SidSel = {
+        val k = sidKindOf(sdb, s)
+        val cur = sidSeqOf(sdb, s, k)
+        SelRef({ sid: s, kind: k,
+                 argSeq: if (k == KLayout or pick == 1) cur
+                         else if (pick == 2 and cur > 1) cur - 1
+                         else if (pick == 3) cur + 1
+                         else 0 })
+    }
+
+    // Everything the walk tests: the two special stateids, which are always
+    // NFS4ERR_BAD_STATEID here, and every live stateid under each seqid.
+    def tsPool: Set[SidSel] =
+        Set(0, 1, 2, 3).fold(Set(SelAnon, SelBypass), (acc, pick) =>
+            acc.union(tsLiveSids.map(s => tsSel(s, pick))))
+
+    // TEST_STATEID (RFC 8881 18.48) of one to three stateids.  The asking
+    // client is drawn independently of the stateids, on purpose: with two
+    // clients that is how "another client's stateid" (NFS4ERR_BAD_STATEID,
+    // the stateids are judged for the client of the session) gets generated
+    // next to the client's own.
+    action testStateid = all {
+        MINOR >= 1,
+        readyClients.size() > 0,
+        {
+            nondet c = oneOf(readyClients)
+            nondet s1 = oneOf(tsPool)
+            nondet s2 = oneOf(tsPool)
+            nondet s3 = oneOf(tsPool)
+            nondet n = oneOf(Set(1, 2, 3))
+            runC(withSess(c, [ RTestStateid([ s1, s2, s3 ].slice(0, n)) ]))
+        },
+    }
+
     action lockReleaseOwner = all {
         MINOR == 0,
         sdb.locks.keys().size() > 0,
@@ -2434,6 +2483,7 @@ module nfs4 {
         lockUnlock,
         lockFree,
         freeStateidOpen,
+        testStateid,
         lockReleaseOwner,
         lockIo,
         delegReturn,
@@ -2462,7 +2512,7 @@ module nfs4 {
         openDowngrade, openDowngrade, closeOpen, closeOpen, openBadSeqid,
         openOddName, openOddName,
         lockNew, lockNew, lockExist, lockCheck, lockUnlock, lockUnlock,
-        lockFree, freeStateidOpen, lockReleaseOwner, delegReturn,
+        lockFree, freeStateidOpen, testStateid, lockReleaseOwner, delegReturn,
         lockIo, lockIo, ioRead, ioWrite,
         nsGetattr,
     }
@@ -2764,6 +2814,58 @@ module nfs4 {
                         | LInit(x) => false
                         | LLeaseLost(x) => false
                     })
+
+    // LOCKT against a range another lock-owner holds -> NFS4ERR_DENIED.  The
+    // stepState walk used to reach this by chance (lockCheck drawing a range
+    // that overlaps a held lock of the other owner) and stopped doing so the
+    // moment another action joined that walk; a bucket that comes and goes
+    // with the seed is no gate, so the shape is exported deterministically.
+    // Lock-owner 6 write-locks bytes 0-3 of a new file; lock-owner 7 of the
+    // same client tests a write lock on byte 1.
+    run locktDeniedRegression =
+        coverageBootRun
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: oseqFor(0, 1),
+                       claim: OCNull("lk"), how: HGuarded({mode: 420}),
+                       access: 3, deny: 0}), RGetfh])))
+            .then(if (MINOR == 0)
+                runC([RPutfh(1), ROpenConfirm({sid: 0, oseq: oseqFor(0, 1)})])
+                else runC(withSess(0, [RPutfh(1), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(1),
+                RLock({wr: true, lo: 0, hi: 4, newOwner: true, openSid: 0,
+                       lockSid: -1, lockOwner: 6, oseq: oseqFor(0, 1),
+                       lseq: lseqFor(0, 6)})])))
+            .then(runC(withSess(0, [RPutfh(1),
+                RLockt({client: 0, lockOwner: 7, wr: true, lo: 1, hi: 2})])))
+
+    // TEST_STATEID, every answer the model predicts, in one fixed trace (4.1+
+    // cells only).  The walk reaches NFS4ERR_OLD_STATEID only after an open's
+    // seqid has advanced and never presents a closed stateid at all, so the
+    // shapes are exported deterministically.  Open stateid 0 is opened and
+    // upgraded (seqid 2), then tested by its owner under the wildcard, the
+    // current, the previous and the next seqid together with both special
+    // stateids; tested by a second client; closed; and tested again.
+    run testStateidRegression =
+        coverageBootRun
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: 0, claim: OCNull("ts"),
+                       how: HUnchecked({mode: 420, truncate: false}),
+                       access: 1, deny: 0}), RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: 0, claim: OCNull("ts"),
+                       how: HNoCreate, access: 2, deny: 0}), RGetfh])))
+            .then(runC(withSess(0, [RTestStateid([
+                tsSel(0, 0), tsSel(0, 1), tsSel(0, 2), tsSel(0, 3),
+                SelAnon, SelBypass])])))
+            .then(runC([RExchangeId({ownerSym: 2, verfSym: 1})]))
+            .then(runC([RCreateSession({client: 1, csaSeq: 1, backChan: true})]))
+            .then(runC(withSess(1, [RReclaimComplete])))
+            .then(runC(withSess(1, [RTestStateid([tsSel(0, 0), tsSel(0, 1)])])))
+            .then(runC(withSess(0, [RPutfh(1),
+                RClose({sid: 0, argSeq: 0, oseq: 0})])))
+            .then(runC(withSess(0, [RTestStateid([
+                SelRef({sid: 0, kind: KOpen, argSeq: 0}),
+                SelRef({sid: 0, kind: KOpen, argSeq: 2})])])))
 
     // SECINFO of an over-long name.  The random walk reaches it only when
     // nsBadName draws both its SECINFO arm and NLONG (one draw in 133), which

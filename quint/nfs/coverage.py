@@ -631,6 +631,18 @@ def classify_compound4(lab, names, buckets, lock_bytes, deleg_types=None):
             if isinstance(r, dict) and r.get("st", 0) == 0:
                 buckets.add(f"v4:x:open-{name}-ok")
 
+    # TEST_STATEID answers one status per stateid, inside a reply whose own
+    # status stays NFS4_OK (RFC 8881 18.48.3), so the per-op bucket above only
+    # ever says v4:STestStateid:OK and cannot tell a corpus that tested
+    # nothing but valid stateids from one that also reached the refusals.
+    # Name each per-stateid status the corpus predicts.
+    for r in lab["results"]:
+        v = r["value"]
+        if r["tag"] != "STestStateid" or not isinstance(v, dict):
+            continue
+        for code in v.get("codes", []):
+            buckets.add(f"v4:x:test-stateid-{nm(code)}")
+
 
 def analyze4(trace_files, model_dir):
     names = load_status_names(model_dir)
