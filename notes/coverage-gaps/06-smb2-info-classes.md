@@ -15,50 +15,94 @@ clients use many of them all the time: standard info for size and link count,
 network open info on every open, attribute tag info, stream info,
 allocation size, and basic info to set times and attributes.
 
+The MS-* section numbers here have not been checked against the documents.
+
 ## What the model has today
 
-- **QUERY_INFO:** only `CQueryBasic(FidSel)` (`quint/smb2/smb2_ops.qnt:284`),
-  whose reply `RQueryBasic` carries an `AttrSnap` (ftype, nlink, sizeBlocks).
-- **SET_INFO:** only three classes, as separate commands:
-  - `CSetEof` (`FileEndOfFileInformation`)
-  - `CSetDisposition` (`FileDispositionInformation`)
-  - `CSetRename` (`FileRenameInformation`)
-- No filesystem or security info classes.
+All in `quint/smb2/smb2_ops.qnt` unless noted.
+
+**QUERY_INFO: one command, and it is standard info under another name.**
+
+- `CQueryBasic(FidSel)` in `Cmd`, evaluated by `doCmdQueryBasic`.
+- Its reply `RQueryBasic` carries an `AttrSnap`:
+  `{ ftype, nlink, sizeBlocks, change, deletePending }`.
+- Despite the name, the harness sends **FileStandardInformation**, not
+  FileBasicInformation: `req_query_standard` in `harness/samba/smb2_wire.py`,
+  parsed by `parse_standard_info` (which cites MS-FSCC 2.4.41).
+- `check_query` in `harness/samba/smb2_replay.py` already compares four
+  fields with the server: `directory`, `nlink`, `deletePending` and the
+  end-of-file size. It skips `change` on purpose, since no wire field carries
+  a comparable value.
+- `doCmdQueryBasic` has two outcomes only: `ST_FILE_CLOSED` for an unknown
+  handle, `ST_SUCCESS` otherwise. **It has no access check.**
+- The `stepInfo` flavour in `smb2.qnt`, registered through
+  `harness/samba/configs/info.json`, is what generates it.
+
+So link count, size, the directory flag and delete-pending are **already
+modelled and already replayed**. An earlier version of this doc listed
+standard info as the first thing to add. That was wrong.
+
+**SET_INFO: three classes, as separate commands.**
+
+| Command | Class | Evaluator |
+|---------|-------|-----------|
+| `CSetEof` | FileEndOfFileInformation | `doCmdSetEof` |
+| `CSetDisposition` | FileDispositionInformation | `doCmdSetDisposition` |
+| `CSetRename` | FileRenameInformation | `doCmdSetRename` |
+
+**Other facts that shape the work:**
+
+- `DesiredAccess` is reduced to four axes: `{ r, w, h, d }`, where `h` is
+  "handle/attr". An `Open` record keeps the granted set in `granted`. Any
+  new access check has to be expressed on those axes, or the axes have to
+  grow.
+- The harness also has `req_query_internal` (FileInternalInformation), used
+  to learn file identity. It is a harness tool, not a model command.
+- No file attributes (read-only, hidden), no allocation size, no filesystem
+  or security classes.
 
 ## What we'll add
 
 Pick classes by how much behaviour they carry, not by how many there are.
-Suggested order:
 
-1. **`FileStandardInformation`** (query). Size, link count, delete-pending,
-   directory flag. Delete-pending is the interesting field, because the model
-   already tracks delete-on-close.
-2. **`FileBasicInformation`** (set). Attributes such as read-only and hidden.
-   Timestamps stay abstract. The read-only attribute changes what later opens
-   may do, which is real behaviour.
-3. **`FileAllocationInformation`** (set). Allocation size versus end of
-   file, alongside `CSetEof`.
-4. **`FileLinkInformation`** (set). Creates a hard link, with its own
-   `ReplaceIfExists`. Pair it with [gap 4](04-smb2-rename-replace.md).
-5. **`FileFsSizeInformation` and friends** (filesystem query). Mostly fixed
-   values, so they only test the error paths. Low priority.
+| # | Change | Why it is worth it | Size |
+|---|--------|--------------------|------|
+| 1 | **Access check on the existing query.** MS-FSA requires `FILE_READ_ATTRIBUTES` for standard info. | A handle opened without it should be refused. Today the model answers `SUCCESS` for every live handle, the same shape of bug the model once had for rename (see the M-20 note in `doCmdSetRename`). Check first whether the `h` axis already implies it for every open the generator makes; if so this is unreachable and can be skipped. | small |
+| 2 | **`FileBasicInformation` (set): the read-only attribute.** | Read-only changes what later opens and deletes may do: a delete-on-close open of a read-only file fails with `STATUS_CANNOT_DELETE`. That is real state-dependent behaviour. Timestamps stay abstract. | medium: a new field on the inode or in `StateDB`, and new arms in `doCmdCreate` and `doCmdSetDisposition` |
+| 3 | **`FileLinkInformation` (set).** | Creates a hard link, with its own `ReplaceIfExists`. `nlink` is already checked by the replayer, so the effect is observable today. `fsLink` exists in the shared fs core. Pair it with [gap 4](04-smb2-rename-replace.md). | medium |
+| 4 | **`FileAllocationInformation` (set).** | Allocation size versus end of file. The shared fs core has `BZero` blocks (allocated, reads as zero), so the state exists. | medium |
+| 5 | **Error arms for the info machinery itself:** `STATUS_INVALID_INFO_CLASS`, `STATUS_INFO_LENGTH_MISMATCH`, `STATUS_BUFFER_OVERFLOW` on a short output buffer. | Cheap, stateless, and servers differ here. | small each |
+| 6 | **`FileFsSizeInformation` and friends.** | Mostly fixed values. Low priority. | small |
 
-For each class:
-- A model request and reply.
-- The access check the class needs. Each class requires certain access
-  rights, for example `FILE_WRITE_ATTRIBUTES` for basic info.
-- `STATUS_INVALID_INFO_CLASS` and `STATUS_INFO_LENGTH_MISMATCH` arms.
-- Tests, and wire support in `harness/samba/smb2_wire.py`.
+For each:
+
+- a `Cmd` variant, a `Res` variant and a `doCmd...` evaluator
+- an action in a step flavour in `smb2.qnt` (`stepInfo` is the natural home)
+- tests in `smb2Test.qnt`
+- a `req_...` builder in `smb2_wire.py` and an arm in `smb2_replay.py`
+- a deviation in `quint/smb2/corpus.schema.json` and
+  `harness/samba/samba_deviations.py` if Samba disagrees
+
+### Rename the existing command?
+
+`CQueryBasic` queries standard info. Renaming it to `CQueryStandard` would
+make the model say what it does, at the cost of touching every trace and
+the chimera replayer that consumes them. Raise it with the maintainers; do
+not do it as a drive-by.
 
 ## Open questions
 
 - Should these become one generic `CQueryInfo({ cls, ... })` and
   `CSetInfo`, or keep one command per class as now? Generic is closer to the
-  wire; per-class is closer to the current model style. Ask the maintainers.
-- How much does smbprotocol already decode? It has info-class structures for
-  many classes, which saves harness work.
+  wire; per-class matches the current style. Ask the maintainers.
+- `smb2_wire.py`'s header says smbprotocol is used "at its RAW layer only"
+  and that the module hand-builds each request. So new classes mean
+  hand-written packing, as `req_set_rename` does. Budget for that.
+- Does the read-only attribute belong on the shared inode
+  (`quint/nfs/nfs4_fs.qnt`, also used by nfs4) or in smb2's own `StateDB`?
+  The second avoids touching nfs4.
 
 ## Done when
 
-- The chosen classes have tests and replay against Samba, and any divergence
-  is recorded.
+- The chosen rows have tests and replay against Samba, and any divergence is
+  recorded.
