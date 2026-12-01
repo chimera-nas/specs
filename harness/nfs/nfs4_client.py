@@ -83,6 +83,7 @@ OP_LAYOUTCOMMIT = 49
 OP_LAYOUTGET = 50
 OP_LAYOUTRETURN = 51
 OP_SEQUENCE = 53
+OP_TEST_STATEID = 55
 OP_DESTROY_CLIENTID = 57
 OP_RECLAIM_COMPLETE = 58
 OP_ALLOCATE = 59
@@ -596,6 +597,15 @@ def enc_reclaim_complete(one_fs=False):
 def enc_free_stateid(sid):
     p = _op(OP_FREE_STATEID)
     pack_stateid(p, sid)
+    return _done(p)
+
+
+def enc_test_stateid(sids):
+    """TEST_STATEID4args (RFC 8881 18.48.1): ts_stateids<>."""
+    p = _op(OP_TEST_STATEID)
+    p.uint32(len(sids))
+    for sid in sids:
+        pack_stateid(p, sid)
     return _done(p)
 
 
@@ -1170,6 +1180,14 @@ def _dec_getdeviceinfo(u, st):
     return out
 
 
+def _dec_test_stateid(u, st):
+    # TEST_STATEID4resok (RFC 8881 18.48.2): tsr_status_codes<>, one per
+    # stateid tested, in request order.
+    if st != NFS4_OK:
+        return {}
+    return {"codes": [u.uint32() for _ in range(u.uint32())]}
+
+
 def _dec_seek(u, st):
     if st != NFS4_OK:
         return {}
@@ -1315,6 +1333,7 @@ DECODERS = {
     OP_LAYOUTGET: _dec_layoutget,
     OP_LAYOUTRETURN: _dec_layoutreturn,
     OP_SEQUENCE: _dec_sequence,
+    OP_TEST_STATEID: _dec_test_stateid,
     OP_DESTROY_CLIENTID: _dec_void,
     OP_RECLAIM_COMPLETE: _dec_void,
     OP_ALLOCATE: _dec_void,
