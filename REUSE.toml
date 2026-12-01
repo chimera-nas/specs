@@ -27,3 +27,11 @@ SPDX-License-Identifier = "MIT"
 path = ["harness/*/configs/*.json"]
 SPDX-FileCopyrightText = "2026 The Quint Specs Authors"
 SPDX-License-Identifier = "MIT"
+
+# The example configs a model family carries for its own build cell, where it
+# has no conformance harness in this repo.  Same reason: JSON carries no inline
+# header.
+[[annotations]]
+path = ["quint/*/configs/*.json"]
+SPDX-FileCopyrightText = "2026 The Quint Specs Authors"
+SPDX-License-Identifier = "MIT"

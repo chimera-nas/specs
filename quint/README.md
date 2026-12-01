@@ -6,11 +6,13 @@ SPDX-License-Identifier: MIT
 
 # The models
 
-Seven models live under this directory. Each one is an oracle for a protocol:
-given a request and the state the earlier requests left behind, it says what a
-conformant server must answer. Nothing here talks to a server. The build
-random-walks each model to produce traces, and a replay harness sends those
-traces to a real server and compares every reply with what the model predicted.
+Eight models live under this directory. Seven of them are oracles for a
+protocol: given a request and the state the earlier requests left behind, each
+says what a conformant server must answer. The eighth, nfssession, predicts a
+server's session bookkeeping rather than its replies. Nothing here talks to a
+server. The build random-walks each model to produce traces, and a replay
+harness sends those traces to a real server and compares every reply with what
+the model predicted.
 
 This page is the map: what each model covers, the shape they all share, and how
 a model becomes a trace. The detail lives in the header comments of the `.qnt`
@@ -25,6 +27,7 @@ files, which are long on purpose and are the place to go next.
 | [`s3/`](s3/) | `s3` | one HTTP request | AWS S3 API Reference, RFC 9110 |
 | [`nfsaux/`](nfsaux/) | `nfsaux` | one RPC to one of four programs | RFC 1833, RFC 1813 Appendices I and II |
 | [`nfsdrc/`](nfsdrc/) | `nfsdrc` | one RPC, a retransmit, or a transport event | RFC 1813, RFC 7530, RFC 8881 Section 2.10.6 |
+| [`nfssession/`](nfssession/) | `nfssession` | one request's step, or a session event | RFC 8881 Sections 2.10, 18.37, 18.46 |
 
 `nfs3/` and `nfs4/` hold only a `corpus.schema.json` each. The two NFS models
 are separate families for the build but share the `nfs/` directory.
@@ -53,10 +56,11 @@ lists, maps (`K -> V`), records and tagged unions taken apart with `match`.
 
 ## The shape every model shares
 
-**The reply is in the state.** Every step writes the request it made and the
-reply the standard requires into a variable called `lastOp`. A trace is the
-sequence of states, so it is also the sequence of requests and expected replies,
-and `lastOp` is the only thing a replay harness has to read.
+**The reply is in the state.** Every step of every model but nfssession writes
+the request it made and the reply the standard requires into a variable called
+`lastOp`. A trace is the sequence of states, so it is also the sequence of
+requests and expected replies, and `lastOp` is the only thing a replay harness
+has to read.
 
 **A pure evaluator and a thin generator.** What the server does is a
 deterministic pure function of the state and the request: `evalCompound` in
@@ -73,12 +77,12 @@ and apply it. That is why the larger models are split the same way:
 The smb2 model has no filesystem of its own. It imports `nfs/nfs4_fs.qnt`, and
 nothing else from NFS.
 
-**Step flavours.** Each model has a mixed `step` and a set of narrower ones
-(`stepLease`, `stepNamespace`, `stepNotify`, and so on). A flavour is a
-different mix of the same actions, chosen with `--step`, so that a walk of a few
-dozen steps stays in one area long enough to reach its deep states. An action
-listed twice inside an `any` is drawn twice as often; that is the weighting
-mechanism, not a mistake.
+**Step flavours.** Each model but nfssession, which has only `step`, has a
+mixed `step` and a set of narrower ones (`stepLease`, `stepNamespace`,
+`stepNotify`, and so on). A flavour is a different mix of the same actions,
+chosen with `--step`, so that a walk of a few dozen steps stays in one area
+long enough to reach its deep states. An action listed twice inside an `any` is
+drawn twice as often; that is the weighting mechanism, not a mistake.
 
 Changing which actions a flavour contains reshuffles every seeded draw made
 through it, and so rewrites that flavour's whole corpus. This is why some
@@ -269,6 +273,15 @@ The duplicate-request caches of NFSv3 and NFSv4.0: a retransmit must be
 answered from the cache and nothing else may be. See
 [`nfsdrc/README.md`](nfsdrc/README.md), which is also the gentlest
 introduction to how a model here is put together.
+
+### nfssession
+
+One NFSv4.1 session and the requests using it: admission against
+DESTROY_SESSION and the other ways a session retires, and when its memory may
+go. Unlike the others it predicts no replies. Its state is the session's
+bookkeeping and a harness replays it against the server's session code
+in-process. It has no `lastOp`. See
+[`nfssession/README.md`](nfssession/README.md).
 
 ## Running a model by hand
 

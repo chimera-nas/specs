@@ -1231,6 +1231,24 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# Model cells: families with no harness in this repository
+#
+# A family's self-tests run only when a registered cell generates from it, and
+# the families below have no conformance harness here: their only replayer
+# lives in a consuming project.  So each gets one small example cell, which
+# makes every build of this repository, and so every pull request, run the
+# family's self-tests and generate its traces.  Nothing replays these traces
+# here.  Standalone only, for the same reason as the conformance suites: a
+# consumer registers its own cells from its own configs.
+# ---------------------------------------------------------------------------
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    specs_corpus(NAME    models/nfssession
+                 FAMILY  nfssession
+                 CONFIG  ${Q}/nfssession/configs/example.json
+                 OUT_DIR NFSSESSION_EXAMPLE_TRACES)
+endif()
+
+# ---------------------------------------------------------------------------
 # Emit the build edges for every cell registered above (cmake/SpecsCorpus.cmake).
 #
 # A CONSUMER calls this itself, after its own specs_corpus() registrations; this
