@@ -73,6 +73,72 @@ set(Q ${CMAKE_CURRENT_SOURCE_DIR}/quint)
 # Standalone conformance configurations still need their own coverage policy.
 
 # ---------------------------------------------------------------------------
+# The nfs4 run instances (quint/nfs/nfs4_run.qnt)
+#
+# nfs4_run.qnt holds the hand-written instances its header tells a reader to
+# `quint run`, but no corpus comes from it: every cell is rendered from a config
+# by tools/mkconfig.js, so nothing here ever simulated those modules.  A
+# constant the model grows can then go unbound in them unnoticed -- typecheck
+# still passes, and every instance fails at init with "Uninitialized const".
+# That is how P_ROOT_EXPORT went missing from all twelve until f2af755.
+#
+# This test simulates every module in the file.  It reuses tools/gen.js, so the
+# family is elaborated once (about 12s) and each instance then costs well under
+# a second; `quint run` per instance would pay the elaboration twelve times.
+# The module list is read from the file at configure time, so an instance added
+# later is covered without touching this block.  The traces it writes are
+# thrown away -- what counts is that init, the default `step` and `inv` hold
+# for every instance.
+#
+# Top-level builds only, like the conformance suites below: a consumer that
+# embeds this repo gets the corpus API, not this repo's own model checks.
+# ---------------------------------------------------------------------------
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(NFS4_RUN_QNT ${Q}/nfs/nfs4_run.qnt)
+    set(NFS4_RUN_DIR ${CMAKE_BINARY_DIR}/run-instances/nfs4)
+    set(NFS4_RUN_SPEC ${CMAKE_BINARY_DIR}/run-instances/nfs4.gen.json)
+    # Reconfigure when the file changes, so the module list stays current.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${NFS4_RUN_QNT})
+
+    file(STRINGS ${NFS4_RUN_QNT} nfs4_run_lines REGEX "^module [A-Za-z0-9_]+")
+    set(nfs4_run_batches "")
+    foreach(line ${nfs4_run_lines})
+        string(REGEX REPLACE "^module ([A-Za-z0-9_]+).*" "\\1" mod "${line}")
+        if(nfs4_run_batches)
+            string(APPEND nfs4_run_batches ",\n")
+        endif()
+        string(APPEND nfs4_run_batches
+               "    {\"outdir\": \"${NFS4_RUN_DIR}\", \"main\": \"${mod}\", "
+               "\"step\": \"step\", \"maxSteps\": 80, \"nTraces\": 2, "
+               "\"seed\": \"0x1\", \"naming\": \"${mod}_{seq}\"}")
+    endforeach()
+    if(NOT nfs4_run_batches)
+        message(FATAL_ERROR "no `module` lines found in ${NFS4_RUN_QNT}")
+    endif()
+
+    # The gen.js spec format is documented at the top of tools/gen.js.  No
+    # self-tests: nfs4Test runs as part of the corpus build already.
+    file(WRITE ${NFS4_RUN_SPEC}
+"{
+  \"quintCli\": \"${QUINT_BIN}\",
+  \"model\": \"${NFS4_RUN_QNT}\",
+  \"backend\": \"${SPECS_QUINT_BACKEND}\",
+  \"tests\": [],
+  \"batches\": [
+${nfs4_run_batches}
+  ]
+}
+")
+
+    add_test(NAME models/nfs4/run-instances
+             COMMAND ${NODE_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen.js
+                     ${NFS4_RUN_SPEC})
+    set_tests_properties(models/nfs4/run-instances PROPERTIES
+        LABELS "models;nfs4"
+        TIMEOUT 600)
+endif()
+
+# ---------------------------------------------------------------------------
 # Samba conformance (harness/samba)
 #
 # The smb2 model encodes MS-SMB2 / MS-FSA, not any one server.  These tests are
