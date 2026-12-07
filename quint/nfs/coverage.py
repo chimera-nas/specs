@@ -636,6 +636,15 @@ def classify_compound4(lab, names, buckets, lock_bytes, deleg_types=None):
     # ever says v4:STestStateid:OK and cannot tell a corpus that tested
     # nothing but valid stateids from one that also reached the refusals.
     # Name each per-stateid status the corpus predicts.
+    #
+    # These buckets name the status, not its cause.  BAD_STATEID is predicted
+    # for a special stateid, a seqid past the current one, a closed or freed
+    # stateid and another client's live one, and a single SelAnon keeps the
+    # bucket alive: it does NOT show that a corpus still reaches the
+    # cross-client case, the one a server has been found to get wrong
+    # (G4-test-stateid-any-client).  That case is held by the
+    # testStateidRegression scenario; telling it apart here would need the
+    # state before the compound, which this classifier does not read.
     for r in lab["results"]:
         v = r["value"]
         if r["tag"] != "STestStateid" or not isinstance(v, dict):

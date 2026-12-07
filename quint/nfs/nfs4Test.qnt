@@ -771,10 +771,11 @@ module nfs4Test42 {
             .expect(asTestStateid(resAt(1)).codes ==
                     [ E_BAD_STATEID, E_BAD_STATEID ])
 
-    // A stateid is judged "for the client of the current session" (RFC 8881
-    // 18.48.3): client 0's live open stateid is BAD_STATEID when client 1
-    // asks about it, whatever seqid client 1 presents, and still OK for
-    // client 0.
+    // "All stateids are interpreted as being associated with the client for
+    // the current session" (RFC 8881 18.48.3): client 0's live open stateid
+    // (seqid 2) is BAD_STATEID when client 1 asks about it, whatever seqid
+    // client 1 presents -- zero, a superseded one, the current one or a
+    // later one -- and still OK for client 0.
     run testStateidOtherClientTest =
         testStateidSetup
             .then(runC([ RExchangeId({ ownerSym: 2, verfSym: 1 }) ]))
@@ -783,10 +784,12 @@ module nfs4Test42 {
             .expect(lastStatus == OK)
             .then(runC([ RSequence({ sess: 1, slot: 0, seq: 1,
                                      cacheThis: true }),
-                         RTestStateid([ tsOpen(0), tsOpen(1) ]) ]))
+                         RTestStateid([ tsOpen(0), tsOpen(1), tsOpen(2),
+                                        tsOpen(3) ]) ]))
             .expect(lastStatus == OK)
             .expect(asTestStateid(resAt(1)).codes ==
-                    [ E_BAD_STATEID, E_BAD_STATEID ])
+                    [ E_BAD_STATEID, E_BAD_STATEID, E_BAD_STATEID,
+                      E_BAD_STATEID ])
             .then(runC([ seq0(3), RTestStateid([ tsOpen(0) ]) ]))
             .expect(asTestStateid(resAt(1)).codes == [ OK ])
 
@@ -807,6 +810,98 @@ module nfs4Test42 {
                                      cacheThis: true }),
                          RTestStateid([ SelRef({ sid: 3, kind: KOpen,
                                                  argSeq: 0 }) ]) ]))
+            .expect(asTestStateid(resAt(1)).codes == [ OK ])
+
+    // A selector for stateid sid under seqid seq.  The kind is only a label
+    // here (testStateidKindIgnoredTest); it is given truthfully.
+    def tsRef(sid: int, kind: SidKind, seq: int): SidSel =
+        SelRef({ sid: sid, kind: kind, argSeq: seq })
+
+    // One LIVE stateid of each kind that is not an open: a lock stateid, a
+    // delegation and a layout, all client 0's.  Each is found in its own
+    // table and judged by its own record: OK at its current seqid,
+    // OLD_STATEID behind it, BAD_STATEID past it, and BAD_STATEID for
+    // client 1 whatever the seqid.  (The delegation stays at seqid 1, so it
+    // has no superseded seqid to present.)
+    //
+    // Two answers are pinned here on purpose:
+    //
+    // - a layout stateid under argSeq zero is OK.  Zero is the model's
+    //   "current seqid" form, not a literal zero on the wire, which a layout
+    //   stateid may not carry (RFC 8881 12.5.3); the walk never presents it
+    //   (tsSel).
+    // - a delegation under recall is still OK: it stays valid until it is
+    //   returned or the server revokes it, and the model has no revocation
+    //   deadline.  The walk leaves recalled delegations out (tsLiveSids)
+    //   because a server may by then have revoked one.
+    run testStateidLiveKindsTest =
+        openCreateRun
+            // Lock stateid 2, advanced to seqid 2 by a partial unlock.
+            .then(runC([ seq0(2), RPutfh(1),
+                         RLock({ wr: true, lo: 0, hi: 6, newOwner: true,
+                                 openSid: 0, lockSid: -1, lockOwner: 6,
+                                 oseq: 0, lseq: 0 }) ]))
+            .expect(lastStatus == OK and asLock(resAt(2)).seq == 1)
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLocku({ sid: 2, argSeq: 0, lseq: 0, lo: 2, hi: 4 }) ]))
+            .expect(lastStatus == OK and sdb.locks.get(2).seq == 2)
+            // Layout stateid 3, advanced to seqid 2 by a second LAYOUTGET.
+            .then(runC([ seq0(4), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 4,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and asLayoutget(resAt(2)).seq == 1)
+            .then(runC([ seq0(5), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 4, hi: 6,
+                                      sel: SelRef({ sid: 3, kind: KLayout,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and asLayoutget(resAt(2)).seq == 2)
+            .expect(sdb.locks.keys() == Set(2) and
+                    sdb.delegs.keys() == Set(1) and
+                    sdb.layouts.keys() == Set(3) and
+                    sdb.delegs.get(1).seq == 1)
+            // The owner.
+            .then(runC([ seq0(6),
+                         RTestStateid([ tsRef(2, KLock, 2), tsRef(2, KLock, 1),
+                                        tsRef(2, KLock, 3),
+                                        tsRef(1, KDeleg, 1),
+                                        tsRef(1, KDeleg, 2),
+                                        tsRef(3, KLayout, 2),
+                                        tsRef(3, KLayout, 1),
+                                        tsRef(3, KLayout, 3),
+                                        tsRef(3, KLayout, 0) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ OK, E_OLD_STATEID, E_BAD_STATEID,
+                      OK, E_BAD_STATEID,
+                      OK, E_OLD_STATEID, E_BAD_STATEID, OK ])
+            // Another client.
+            .then(runC([ RExchangeId({ ownerSym: 2, verfSym: 1 }) ]))
+            .then(runC([ RCreateSession({ client: 1, csaSeq: 1,
+                                          backChan: true }) ]))
+            .expect(lastStatus == OK)
+            .then(runC([ RSequence({ sess: 1, slot: 0, seq: 1,
+                                     cacheThis: true }),
+                         RTestStateid([ tsRef(2, KLock, 2), tsRef(2, KLock, 1),
+                                        tsRef(1, KDeleg, 1),
+                                        tsRef(3, KLayout, 2),
+                                        tsRef(3, KLayout, 1) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, E_BAD_STATEID, E_BAD_STATEID,
+                      E_BAD_STATEID, E_BAD_STATEID ])
+            // Client 1 opens the file for writing: client 0's write
+            // delegation is recalled, and is still a valid stateid.
+            .then(runC([ RSequence({ sess: 1, slot: 1, seq: 1,
+                                     cacheThis: false }),
+                         RReclaimComplete ]))
+            .then(runC([ RSequence({ sess: 1, slot: 0, seq: 2,
+                                     cacheThis: true }), RPutrootfh,
+                         ROpen({ client: 1, owner: 1, oseq: 0,
+                                 claim: OCNull("f"), how: HNoCreate,
+                                 access: 2, deny: 0 }) ]))
+            .expect(lastStatus == E_DELAY and sdb.delegs.get(1).recalled)
+            .then(runC([ seq0(7), RTestStateid([ tsRef(1, KDeleg, 1) ]) ]))
             .expect(asTestStateid(resAt(1)).codes == [ OK ])
 
     // --- I/O through lock and delegation stateids ---------------------
@@ -1752,6 +1847,12 @@ module nfs4Test42 {
 
     run randomDataWalkTest =
         init.then(80.reps(_ => all { inv, stepData }))
+
+    // The state workload with TEST_STATEID drawn in between: the only walk
+    // in this repository that runs testStateid and its pool (tsLiveSids,
+    // tsSel, tsPool), since no cell here has a stepStateid batch.
+    run randomStateidWalkTest =
+        init.then(80.reps(_ => all { inv, stepStateid }))
 }
 
 // ---------------------------------------------------------------------

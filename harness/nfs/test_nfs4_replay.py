@@ -479,6 +479,17 @@ class TestStateid(unittest.TestCase):
     def test_a_short_array_is_a_finding(self):
         self.assertEqual(len(self.check([NFS4_OK, NFS4_OK], [NFS4_OK])), 1)
 
+    def test_a_long_array_is_a_finding(self):
+        # One code more than stateids asked about: a comparison that only
+        # walks the expected entries would accept it.
+        self.assertEqual(len(self.check([NFS4_OK], [NFS4_OK, NFS4_OK])), 1)
+
+    def test_the_same_codes_in_another_order_are_a_finding(self):
+        # The codes answer the stateids position by position, so the right
+        # codes against the wrong stateids are wrong.
+        self.assertEqual(len(self.check([NFS4_OK, NFS4ERR_OLD_STATEID],
+                                        [NFS4ERR_OLD_STATEID, NFS4_OK])), 1)
+
 
 class KN11Scope(unittest.TestCase):
     """KN-11 forgives READ and WRITE status-only; a LOCK one side granted and

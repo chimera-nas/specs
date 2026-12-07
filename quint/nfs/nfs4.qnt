@@ -1671,11 +1671,28 @@ module nfs4 {
             .union(usableLayouts)
 
     // One of those stateids as TEST_STATEID will be handed it.  pick chooses
-    // the seqid: 0 the wildcard, 1 the current one, 2 the one before it
-    // (NFS4ERR_OLD_STATEID, once the seqid has advanced), 3 the one after it
-    // (NFS4ERR_BAD_STATEID).  A layout stateid is always presented with its
-    // current seqid: zero is not a seqid a layout stateid may carry (RFC 8881
-    // 12.5.3), and a layout's earlier seqids have rules of their own.
+    // the seqid: 0 an argSeq of zero, 1 the current seqid, 2 the one before
+    // it (NFS4ERR_OLD_STATEID), 3 the one after it (NFS4ERR_BAD_STATEID).
+    //
+    // Picks 0 and 1 are both predicted NFS4_OK: an argSeq of zero is the
+    // model's "current seqid, no staleness check" (checkSid).  Whether they
+    // differ on the wire is the replayer's doing.  harness/nfs/nfs4_replay.py
+    // sends the server's current seqid for a zero argSeq (wire_seq), never a
+    // literal zero, so against the servers it replays the two picks are one
+    // request: half of the live entries in tsPool are sent twice, and the
+    // seqid-zero rule of RFC 8881 8.2.2 is not put to those servers by
+    // TEST_STATEID.  A replayer that sends the model's seqid as it stands
+    // does test it.
+    //
+    // Pick 2 on a stateid still at seqid 1 has no earlier seqid to present
+    // and falls through to argSeq zero, which is predicted NFS4_OK.
+    //
+    // A layout stateid is presented with its current seqid whatever the
+    // pick, so neither its earlier seqids (which have rules of their own,
+    // RFC 8881 12.5.3) nor a later one is tested.  stepStateid does not
+    // reach that branch at all: stepStateBody draws no LAYOUTGET, so no
+    // layout is in tsLiveSids there.  It is for a flavour that holds
+    // layouts and draws testStateid.
     def tsSel(s: Sid, pick: int): SidSel = {
         val k = sidKindOf(sdb, s)
         val cur = sidSeqOf(sdb, s, k)
@@ -2526,7 +2543,10 @@ module nfs4 {
     // the previous and the next seqid, by their owner and by other clients.
     // A flavour of its own so that a cell opts in with a batch and the
     // existing flavours' walks stay as they were.  4.1+ only: on 4.0 the
-    // action is never enabled and this is stepState.
+    // action is never enabled, so this reaches the steps stepState reaches
+    // -- though not as the same seeded walk, since the draw is still among
+    // three branches.  Walked under the invariants by
+    // randomStateidWalkTest in nfs4Test.qnt.
     action stepStateidBody = any {
         stepStateBody, stepStateBody,
         testStateid,
@@ -2833,13 +2853,16 @@ module nfs4 {
 
     // TEST_STATEID, every answer the model predicts, in one fixed trace (4.1+
     // cells only).  The stepStateid walk reaches NFS4ERR_OLD_STATEID only
-    // after an open's seqid has advanced and never presents a closed stateid
-    // at all, and a cell without a stepStateid batch draws no TEST_STATEID
-    // from any walk, so the shapes are exported deterministically.  Open
-    // stateid 0 is opened and upgraded (seqid 2), then tested by its owner
-    // under the wildcard, the current, the previous and the next seqid
-    // together with both special stateids; tested by a second client; closed;
-    // and tested again.
+    // after an open or a lock stateid's seqid has advanced and never
+    // presents a closed stateid at all, and a cell without a stepStateid
+    // batch draws no TEST_STATEID from any walk, so the shapes are exported
+    // deterministically.  Open stateid 0 is opened and upgraded (seqid 2),
+    // then tested by its owner under each of tsSel's four picks together
+    // with both special stateids; tested by a second client under the same
+    // four picks; closed; and tested again.  Replayed by
+    // harness/nfs/nfs4_replay.py, picks 0 and 1 are both the current seqid
+    // (see tsSel), so each client presents the current seqid twice, the
+    // previous one and the next one.
     run testStateidRegression =
         coverageBootRun
             .then(runC(withSess(0, [RPutfh(ROOT),
@@ -2855,7 +2878,8 @@ module nfs4 {
             .then(runC([RExchangeId({ownerSym: 2, verfSym: 1})]))
             .then(runC([RCreateSession({client: 1, csaSeq: 1, backChan: true})]))
             .then(runC(withSess(1, [RReclaimComplete])))
-            .then(runC(withSess(1, [RTestStateid([tsSel(0, 0), tsSel(0, 1)])])))
+            .then(runC(withSess(1, [RTestStateid([
+                tsSel(0, 0), tsSel(0, 1), tsSel(0, 2), tsSel(0, 3)])])))
             .then(runC(withSess(0, [RPutfh(1),
                 RClose({sid: 0, argSeq: 0, oseq: 0})])))
             .then(runC(withSess(0, [RTestStateid([

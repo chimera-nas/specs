@@ -2112,17 +2112,18 @@ module nfs4ops {
         }
 
     // The status TEST_STATEID reports for one stateid (RFC 8881 18.48.3).
-    // The stateid is judged "for the client of the current session", so one
-    // issued to another client designates no state here and is
-    // NFS4ERR_BAD_STATEID, as are the special stateids ("an invalid special
-    // stateid ... or the stateid does not designate any locking state").  A
-    // live stateid of this client whose seqid is behind the current one is
-    // NFS4ERR_OLD_STATEID.
+    // "All stateids are interpreted as being associated with the client for
+    // the current session", so one issued to another client designates no
+    // state here and is NFS4ERR_BAD_STATEID.  So are the special stateids:
+    // "Special stateids are always considered invalid (they result in the
+    // error code NFS4ERR_BAD_STATEID)."  A live stateid of this client whose
+    // seqid is behind the current one is NFS4ERR_OLD_STATEID.
     //
     // G4-test-stateid-any-client: NFS-Ganesha looks the stateid up without
     // regard to the client asking and reports on another client's live
     // stateid as it would on one of the session's own.  With the deviation on
-    // the ownership check is skipped and the seqid alone decides.
+    // the ownership check is skipped and the seqid alone decides.  (What was
+    // measured, and what is assumed, is in the deviation's schema entry.)
     //
     // "There is no check for the type of stateid object": the kind the
     // request labels the stateid with is ignored, and the table it really
@@ -2130,10 +2131,13 @@ module nfs4ops {
     // label says.)
     //
     // The remaining codes the RFC lists -- NFS4ERR_EXPIRED,
-    // NFS4ERR_ADMIN_REVOKED, NFS4ERR_DELEG_REVOKED -- need a server that
-    // remembers a stateid after invalidating it.  This model forgets the
-    // record at that point (freedSids, expiredSids), so they are not
-    // predicted.
+    // NFS4ERR_ADMIN_REVOKED, NFS4ERR_DELEG_REVOKED -- are not predicted.
+    // When a stateid dies the model drops its record and keeps only the
+    // number (freedSids, expiredSids), which is enough to say it is dead
+    // but not, here, why.  expiredSids is written only by lease loss, a
+    // 4.0-only event, so no stateid TEST_STATEID can be asked about is ever
+    // in it; and revocation by the server is not modelled beyond
+    // revokeLayoutsOn, whose stateids go to freedSids like any freed one.
     pure def testOne(a: Acc, s: SidSel): int =
         match s {
             | SelAnon => E_BAD_STATEID
@@ -2153,14 +2157,23 @@ module nfs4ops {
                 }
         }
 
-    // Whether the selector names a live stateid of a client other than the
-    // session's: the one shape G4-test-stateid-any-client answers differently.
+    // Whether G4-test-stateid-any-client changes the answer for this
+    // selector: a live stateid of a client other than the session's, at a
+    // seqid the seqid check does not itself call bad.  The strict answer is
+    // NFS4ERR_BAD_STATEID and the deviation's is NFS4_OK or
+    // NFS4ERR_OLD_STATEID.  Another client's stateid at a seqid past the
+    // current one is NFS4ERR_BAD_STATEID either way, so it is no hit:
+    // counting it would keep the deviation looking live to
+    // tools/devliveness.py through traces in which it predicted nothing
+    // different.
     pure def tsForeign(a: Acc, s: SidSel): bool =
         match s {
             | SelRef(r) =>
-                sidLiveAny(a.sdb, r.sid) and
-                sidClientOf(a.sdb, r.sid, sidKindOf(a.sdb, r.sid)) !=
-                    a.seqClient
+                sidLiveAny(a.sdb, r.sid) and {
+                    val k = sidKindOf(a.sdb, r.sid)
+                    sidClientOf(a.sdb, r.sid, k) != a.seqClient and
+                    checkSid(a.sdb, r.sid, k, r.argSeq) != SidBad
+                }
             | _ => false
         }
 
