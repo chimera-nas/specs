@@ -340,6 +340,7 @@ module nfs4ops {
         | RDestroyClientid(ClientId)
         | RReclaimComplete
         | RFreeStateid(SidRef)
+        | RTestStateid(List[SidSel])
         | ROpen({ client: ClientId, owner: int, oseq: int, claim: OpenClaim,
                   how: OpenHow, access: int, deny: int })
         | ROpenConfirm({ sid: Sid, oseq: int })
@@ -435,6 +436,10 @@ module nfs4ops {
         | SDestroyClientid({ st: int, stAccept: Set[int] })
         | SReclaimComplete({ st: int })
         | SFreeStateid({ st: int })
+        // codes: one status per stateid tested, in request order (the
+        // tsr_status_codes array).  `st` is the status of the operation
+        // itself, which a bad stateid does not change.
+        | STestStateid({ st: int, codes: List[int] })
         // recalls: delegation sids for which the harness must observe a
         // CB_RECALL before this op can eventually succeed (the op itself
         // returns NFS4ERR_DELAY under the conflictDelays profile).
@@ -567,6 +572,7 @@ module nfs4ops {
             | SDestroyClientid(x) => x.st
             | SReclaimComplete(x) => x.st
             | SFreeStateid(x) => x.st
+            | STestStateid(x) => x.st
             | SOpen(x) => x.st
             | SOpenConfirm(x) => x.st
             | SOpenDowngrade(x) => x.st
@@ -2079,6 +2085,118 @@ module nfs4ops {
                 .with("locks", smapDrop(a.sdb.locks, r.sid))
                 .with("freedSids", a.sdb.freedSids.union(Set(r.sid)))
             emit(a.with("sdb", sdb2), SFreeStateid({ st: OK }))
+        }
+
+    // Whether a stateid is live in any table, and which one.  Stateids of
+    // every kind are numbered from one counter (nextSid), so a live one sits
+    // in exactly one table.  sidKindOf is only meaningful when sidLiveAny
+    // holds.
+    pure def sidLiveAny(sdb: StateDB, sid: Sid): bool =
+        sidLive(sdb, sid, KOpen) or sidLive(sdb, sid, KLock) or
+        sidLive(sdb, sid, KDeleg) or sidLive(sdb, sid, KLayout)
+
+    pure def sidKindOf(sdb: StateDB, sid: Sid): SidKind =
+        if (sidLive(sdb, sid, KOpen)) KOpen
+        else if (sidLive(sdb, sid, KLock)) KLock
+        else if (sidLive(sdb, sid, KDeleg)) KDeleg
+        else KLayout
+
+    // The client a live stateid was issued to.  Only meaningful when
+    // sidLive holds for (sid, kind).
+    pure def sidClientOf(sdb: StateDB, sid: Sid, kind: SidKind): ClientId =
+        match kind {
+            | KOpen => sdb.opens.get(sid).client
+            | KLock => sdb.locks.get(sid).client
+            | KDeleg => sdb.delegs.get(sid).client
+            | KLayout => sdb.layouts.get(sid).client
+        }
+
+    // The status TEST_STATEID reports for one stateid (RFC 8881 18.48.3).
+    // "All stateids are interpreted as being associated with the client for
+    // the current session", so one issued to another client designates no
+    // state here and is NFS4ERR_BAD_STATEID.  So are the special stateids:
+    // "Special stateids are always considered invalid (they result in the
+    // error code NFS4ERR_BAD_STATEID)."  A live stateid of this client whose
+    // seqid is behind the current one is NFS4ERR_OLD_STATEID.
+    //
+    // G4-test-stateid-any-client: NFS-Ganesha looks the stateid up without
+    // regard to the client asking and reports on another client's live
+    // stateid as it would on one of the session's own.  With the deviation on
+    // the ownership check is skipped and the seqid alone decides.  (What was
+    // measured, and what is assumed, is in the deviation's schema entry.)
+    //
+    // "There is no check for the type of stateid object": the kind the
+    // request labels the stateid with is ignored, and the table it really
+    // sits in decides.  (The harness sends the same wire stateid whatever the
+    // label says.)
+    //
+    // The remaining codes the RFC lists -- NFS4ERR_EXPIRED,
+    // NFS4ERR_ADMIN_REVOKED, NFS4ERR_DELEG_REVOKED -- are not predicted.
+    // When a stateid dies the model drops its record and keeps only the
+    // number (freedSids, expiredSids), which is enough to say it is dead
+    // but not, here, why.  expiredSids is written only by lease loss, a
+    // 4.0-only event, so no stateid TEST_STATEID can be asked about is ever
+    // in it; and revocation by the server is not modelled beyond
+    // revokeLayoutsOn, whose stateids go to freedSids like any freed one.
+    pure def testOne(a: Acc, s: SidSel): int =
+        match s {
+            | SelAnon => E_BAD_STATEID
+            | SelBypass => E_BAD_STATEID
+            | SelRef(r) =>
+                if (not(sidLiveAny(a.sdb, r.sid))) E_BAD_STATEID
+                else {
+                    val k = sidKindOf(a.sdb, r.sid)
+                    if (sidClientOf(a.sdb, r.sid, k) != a.seqClient and
+                        not(hasDev(a.caps, "G4-test-stateid-any-client")))
+                        E_BAD_STATEID
+                    else match checkSid(a.sdb, r.sid, k, r.argSeq) {
+                        | SidOk => OK
+                        | SidOld => E_OLD_STATEID
+                        | SidBad => E_BAD_STATEID
+                    }
+                }
+        }
+
+    // Whether G4-test-stateid-any-client changes the answer for this
+    // selector: a live stateid of a client other than the session's, at a
+    // seqid the seqid check does not itself call bad.  The strict answer is
+    // NFS4ERR_BAD_STATEID and the deviation's is NFS4_OK or
+    // NFS4ERR_OLD_STATEID.  Another client's stateid at a seqid past the
+    // current one is NFS4ERR_BAD_STATEID either way, so it is no hit:
+    // counting it would keep the deviation looking live to
+    // tools/devliveness.py through traces in which it predicted nothing
+    // different.
+    pure def tsForeign(a: Acc, s: SidSel): bool =
+        match s {
+            | SelRef(r) =>
+                sidLiveAny(a.sdb, r.sid) and {
+                    val k = sidKindOf(a.sdb, r.sid)
+                    sidClientOf(a.sdb, r.sid, k) != a.seqClient and
+                    checkSid(a.sdb, r.sid, k, r.argSeq) != SidBad
+                }
+            | _ => false
+        }
+
+    // TEST_STATEID (RFC 8881 18.48): report, for each stateid in the request,
+    // whether it is still valid for this client.  It reads the state tables
+    // and changes nothing; it uses no filehandle; and its own status stays
+    // NFS4_OK whatever the per-stateid codes are -- those travel in the
+    // result array.
+    pure def opTestStateid(a: Acc, sels: List[SidSel]): Acc =
+        if (a.minor == 0) emit(a, STestStateid({ st: E_OP_ILLEGAL, codes: [] }))
+        // No SEQUENCE, so no client to judge the stateids for.  evalCompound
+        // never gets here: a 4.1+ compound without a SEQUENCE is refused at
+        // its first op, or is a single session-exempt op.  The arm is the
+        // same guard opReclaimComplete has.
+        else if (a.seqClient == -1)
+            emit(a, STestStateid({ st: E_OP_NOT_IN_SESSION, codes: [] }))
+        else {
+            val dev = hasDev(a.caps, "G4-test-stateid-any-client") and
+                      sels.foldl(false, (hit, s) => hit or tsForeign(a, s))
+            emit(if (dev) hitDev(a, "G4-test-stateid-any-client") else a,
+                 STestStateid({ st: OK,
+                                codes: sels.foldl([], (acc, s) =>
+                                           acc.append(testOne(a, s))) }))
         }
 
     // ------------------------------------------------------------------
@@ -3862,6 +3980,7 @@ emit(a,
             | RDestroyClientid(c) => opDestroyClientid(a, c)
             | RReclaimComplete => opReclaimComplete(a)
             | RFreeStateid(sr) => opFreeStateid(a, sr)
+            | RTestStateid(sels) => opTestStateid(a, sels)
             | ROpen(ar) => opOpen(a, ar)
             | ROpenConfirm(ar) => opOpenConfirm(a, ar)
             | ROpenDowngrade(ar) => opOpenDowngrade(a, ar)

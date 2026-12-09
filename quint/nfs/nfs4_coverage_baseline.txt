@@ -175,6 +175,7 @@ v4:SSetclientidConfirm:OK
 v4:SSetxattr:EXIST
 v4:SSetxattr:NOXATTR
 v4:SSetxattr:OK
+v4:STestStateid:OK
 v4:SVerify:NOT_SAME
 v4:SWrite:INVAL
 v4:SWrite:ISDIR
@@ -259,6 +260,9 @@ v4:x:setattr-size-via-deleg-stateid-ok
 v4:x:setattr-size-via-deleg-stateid-openmode
 v4:x:setattr-size-via-lock-stateid
 v4:x:setattr-size-via-lock-stateid-ok
+v4:x:test-stateid-BAD_STATEID
+v4:x:test-stateid-OK
+v4:x:test-stateid-OLD_STATEID
 v4:x:write-same-via-deleg-stateid
 v4:x:write-same-via-deleg-stateid-ok
 v4:x:write-same-via-deleg-stateid-openmode

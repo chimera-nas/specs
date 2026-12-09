@@ -622,6 +622,11 @@ class Replayer:
             return c4.enc_reclaim_complete()
         if tag == "RFreeStateid":
             return c4.enc_free_stateid((v["argSeq"], self.sid_of(v["sid"])))
+        if tag == "RTestStateid":
+            # Each selector goes out as any other stateid argument does:
+            # the special stateids as themselves, a SelRef at the seqid
+            # that keeps the model's distance from the current one.
+            return c4.enc_test_stateid([self.resolve_sel(s) for s in v])
         if tag == "ROpen":
             how = v["how"]
             openhow = None
@@ -968,6 +973,14 @@ class Replayer:
         elif tag == "SLocku":
             self.check_seq_only(tag, wire["stateid"], v["seq"], mism)
             self.relearn_seq(req, wire, v["seq"])
+        elif tag == "STestStateid":
+            # The operation's own status matched (NFS4_OK); what it reports
+            # is the per-stateid array, compared entry for entry.
+            want = list(v["codes"])
+            got = list(wire.get("codes", []))
+            if got != want:
+                self.fnd(mism, tag, "codes", want, got,
+                         "per-stateid status codes differ")
         elif tag == "SLayoutget":
             self.learn_sid(v["sid"], wire["stateid"], mism,
                            expect_seq=v["seq"], what=tag)

@@ -3,9 +3,10 @@
   "description": "The 4.2 ganesha standing as a pNFS METADATA server: LAYOUTGET, LAYOUTCOMMIT, LAYOUTRETURN and GETDEVICEINFO are required rather than explored, so failing to advertise EXCHGID4_FLAG_USE_PNFS_MDS is a failure and not a skip. A single-node ganesha over a local filesystem is not a metadata server, so in practice this cell reports a ctest SKIP -- which is the point: the gap stays visible and attributable.",
   "traceStem": "ganeshaPnfs42",
 
-  // No scenarios: the parent's two pin G4-open-type-before-exist and
-  // G4-compound-tag-length-limit; the latter is switched off below, and a
-  // scenario trace replayed against a cell whose model does not carry the
+  // No scenarios: three of the parent's four each pin a deviation
+  // (G4-open-type-before-exist, G4-compound-tag-length-limit and
+  // G4-test-stateid-any-client); the last two are switched off below, and
+  // a scenario trace replayed against a cell whose model does not carry the
   // deviation would mismatch.  "scenarios" is inherited like "batches", so
   // the empty list is explicit.
   "scenarios": [],
@@ -29,7 +30,9 @@
     "G4-compound-shape-no-result",
     "G4-compound-tag-length-limit",
     "G4-verify-wide-trivial-match",
-    "G4-bindconn-direction-accepted"
+    "G4-bindconn-direction-accepted",
+    // no scenarios here, and no walk of this cell sends TEST_STATEID.
+    "G4-test-stateid-any-client"
   ],
 
   "batches": [
