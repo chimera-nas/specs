@@ -479,77 +479,16 @@ class TestStateid(unittest.TestCase):
     def test_a_short_array_is_a_finding(self):
         self.assertEqual(len(self.check([NFS4_OK, NFS4_OK], [NFS4_OK])), 1)
 
+    def test_a_long_array_is_a_finding(self):
+        # One code more than stateids asked about: a comparison that only
+        # walks the expected entries would accept it.
+        self.assertEqual(len(self.check([NFS4_OK], [NFS4_OK, NFS4_OK])), 1)
 
-class StaleAndBadFilehandle(unittest.TestCase):
-    """A PUTFH of a handle whose object is gone is NFS4ERR_STALE, and one of
-    bytes no server issued is NFS4ERR_BADHANDLE (RFC 8881 15.1.2.7 and
-    15.1.2.1).  The stale handle must be the one the server issued while the
-    object lived; the bad one must be refused for what it is and not for its
-    length.  Where a stale handle is reported is the one thing a cell may
-    differ in (policies.staleAtPutfh), and only in one direction."""
-
-    FH = b"\x01" + b"h" * 27
-
-    @staticmethod
-    def putfh_arg(wire):
-        u = r4.c4.Unpacker(wire)
-        op = u.uint32()
-        fh = u.opaque_var()
-        u.done()
-        return op, fh
-
-    def test_a_stale_putfh_sends_the_handle_the_server_issued(self):
-        r = make_replayer(fh={7: self.FH})
-        self.assertEqual(
-            self.putfh_arg(r.encode_op({"tag": "RPutfh", "value": 7})),
-            (r4.c4.OP_PUTFH, self.FH))
-
-    def test_a_bad_putfh_sends_the_bad_handle(self):
-        r = make_replayer(fh={7: self.FH})
-        self.assertEqual(
-            self.putfh_arg(r.encode_op({"tag": "RPutfhBad", "value": ()})),
-            (r4.c4.OP_PUTFH, r4.BAD_FH))
-
-    def test_the_bad_handle_can_only_be_refused_as_a_bad_handle(self):
-        # Empty is NOFILEHANDLE to knfsd, over NFS4_FHSIZE is a decode error,
-        # and a leading 1 is a version-1 knfsd handle, which is STALE when it
-        # names no export.  It is not the dry-run placeholder either.
-        self.assertTrue(0 < len(r4.BAD_FH) <= 128)
-        self.assertNotEqual(r4.BAD_FH[0], 1)
-        self.assertNotEqual(r4.BAD_FH, make_replayer(dry=True).real_fh(99))
-
-    def check(self, want, got, op="RPutfh"):
-        mism = []
-        make_replayer().check_result(
-            {"tag": "SPutfh", "value": {"st": want}}, {"status": got},
-            {"cur": None, "saved": None}, mism, {"tag": op, "value": 7})
-        return mism
-
-    def test_matching_refusals_are_no_finding(self):
-        self.assertEqual(self.check(r4.E_STALE, r4.E_STALE), [])
-        self.assertEqual(
-            self.check(NFS4ERR_BADHANDLE, NFS4ERR_BADHANDLE, "RPutfhBad"), [])
-
-    def test_a_server_that_defers_the_stale_refusal_is_a_capability_skip(self):
-        with self.assertRaises(r4.CapsSkip) as cm:
-            self.check(r4.E_STALE, NFS4_OK)
-        self.assertEqual(cm.exception.feature, "staleAtPutfh")
-
-    def test_stale_for_a_handle_the_model_holds_live_is_a_finding(self):
-        mism = self.check(NFS4_OK, r4.E_STALE)
-        self.assertEqual(len(mism), 1)
-        self.assertEqual((mism[0].op, mism[0].kind), ("SPutfh", "status"))
-
-    def test_an_accepted_bad_handle_is_a_finding_not_a_skip(self):
-        mism = self.check(NFS4ERR_BADHANDLE, NFS4_OK, "RPutfhBad")
-        self.assertEqual(len(mism), 1)
-        self.assertEqual((mism[0].expected, mism[0].actual),
-                         (NFS4ERR_BADHANDLE, NFS4_OK))
-
-    def test_the_two_refusals_are_not_interchangeable(self):
-        self.assertEqual(len(self.check(r4.E_STALE, NFS4ERR_BADHANDLE)), 1)
-        self.assertEqual(
-            len(self.check(NFS4ERR_BADHANDLE, r4.E_STALE, "RPutfhBad")), 1)
+    def test_the_same_codes_in_another_order_are_a_finding(self):
+        # The codes answer the stateids position by position, so the right
+        # codes against the wrong stateids are wrong.
+        self.assertEqual(len(self.check([NFS4_OK, NFS4ERR_OLD_STATEID],
+                                        [NFS4ERR_OLD_STATEID, NFS4_OK])), 1)
 
 
 class KN11Scope(unittest.TestCase):

@@ -82,6 +82,25 @@ function die(msg) {
   process.exit(1)
 }
 
+// Why a quint stage failed, for the log.  A failed stage comes back as
+// Left({ msg, stage }), not as a stage with an errors field: the reason is msg
+// ("Runtime error", "Invariant violated", "Tests failed", ...) plus what the
+// stage collected -- the error explanations, of which the "[QNT500]
+// Uninitialized const ..." of an instance with an unbound constant is one, and
+// the names of the tests that failed.  Every stage here runs with quiet set,
+// so quint prints none of it itself and this is the only place it can reach
+// the log.  quint can report one error more than once (an unbound constant
+// comes back twice), so repeats are dropped.
+function whyFailed(res) {
+  const { msg, stage } = res.isLeft() ? res.value
+                                      : { msg: res.value.status, stage: res.value }
+  const details = [
+    ...(stage?.errors ?? []).map(e => e.explanation ?? JSON.stringify(e)),
+    ...(stage?.failed ?? []).map(name => `failed: ${name}`),
+  ].map(d => String(d).trim().replace(/\n/g, '\n    '))
+  return [msg ?? 'failed', ...new Set(details)].join('\n    ')
+}
+
 const specPath = process.argv[2]
 if (!specPath) die('usage: gen.js <spec.json>')
 const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'))
@@ -296,11 +315,11 @@ async function main() {
   }
 
   const loaded = await cliCommands.load(argsFor(batches[0]))
-  if (loaded.isLeft()) die(`load ${spec.model}: ${JSON.stringify(loaded.value.errors)}`)
+  if (loaded.isLeft()) die(`load ${spec.model}: ${whyFailed(loaded)}`)
   const parsed = await cliCommands.parse(loaded.value)
-  if (parsed.isLeft()) die(`parse ${spec.model}: ${JSON.stringify(parsed.value.errors)}`)
+  if (parsed.isLeft()) die(`parse ${spec.model}: ${whyFailed(parsed)}`)
   const typechecked = await cliCommands.typecheck(parsed.value)
-  if (typechecked.isLeft()) die(`typecheck ${spec.model}: ${JSON.stringify(typechecked.value.errors)}`)
+  if (typechecked.isLeft()) die(`typecheck ${spec.model}: ${whyFailed(typechecked)}`)
   const stage = typechecked.value
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1)
   const tests = spec.tests ?? []
@@ -313,8 +332,7 @@ async function main() {
     stage.args = argsFor(tc)
     const res = await cliCommands.runTests(stage)
     if (res.isLeft() || (res.value.status && res.value.status !== 'passed')) {
-      die(`self-test ${tc.name} (${tc.main}) failed for ${spec.model}: ` +
-          JSON.stringify(res.value.failed ?? res.value.errors ?? res.value.status))
+      die(`self-test ${tc.name} (${tc.main}) failed for ${spec.model}: ${whyFailed(res)}`)
     }
   }
 
@@ -330,13 +348,22 @@ async function main() {
     const res = batch.run ? await cliCommands.runTests(stage)
                           : await cliCommands.runSimulator(stage)
     // A violated invariant comes back as a Left, exactly as it fails the CLI --
-    // the gate has to keep gating.
-    if (res.isLeft() || (batch.run &&
-        (res.value.passed.length !== 1 ||
-         res.value.passed[0].split('::').pop() !== batch.run))) {
+    // the gate has to keep gating.  A failed batch is reported and the loop
+    // goes on, so one run names every broken batch and not only the first:
+    // the batches are independent, and a constant left unbound is usually
+    // unbound in several instances at once.
+    const label = `${batch.main}/${batch.run ?? batch.step}`
+    if (res.isLeft()) {
       failed++
-      const label = `${batch.main}/${batch.run ?? batch.step}`
-      console.error(`  FAILED ${label}: ${JSON.stringify(res.value.errors ?? res.value.status)}`)
+      console.error(`  FAILED ${label}: ${whyFailed(res)}`)
+      continue
+    }
+    if (batch.run && (res.value.passed.length !== 1 ||
+                      res.value.passed[0].split('::').pop() !== batch.run)) {
+      failed++
+      console.error(`  FAILED ${label}: expected exactly the run ${batch.run} to pass, ` +
+                    `but the runs that passed are ${JSON.stringify(res.value.passed)}`)
+      continue
     }
     // A misspelled run name can select zero tests successfully. Every declared
     // output must exist, including a named regression's single replay trace.
