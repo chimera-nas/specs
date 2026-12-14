@@ -257,14 +257,6 @@
       "doc": "where the cell's filesystem sits in the server's NFSv4 namespace -- a deployment choice, not a divergence. true: it IS the \"/\" export, so PUTROOTFH lands on its root, the model's ROOT is the root of the namespace served, and LOOKUPP there has no parent (NFS4ERR_NOENT, RFC 7530 16.14.4 / RFC 8881 18.14.4). false: it is a NAMED export, one entry in the server's pseudo-filesystem (RFC 7530 7.3), so ROOT has the pseudo-root above it and a LOOKUPP there walks onto it -- NOENT belongs one level higher. Both shapes are conformant and chimera serves both; the cell picks one and the corpus tests exactly that shape. The harness reads it back out of LInit.caps and mounts the trace's filesystem accordingly."
     },
 
-    "P_STALE_AT_PUTFH": {
-      "kind": "policy",
-      "key": "policies.staleAtPutfh",
-      "type": "bool",
-      "default": true,
-      "doc": "where a filehandle whose object is gone is refused -- the standard allows both. NFS4ERR_STALE is among PUTFH's own errors and is equally the error of any operation that uses the handle (RFC 7530 13.1.2.7 / RFC 8881 15.1.2.7, 15.2). true: PUTFH validates the handle and answers NFS4ERR_STALE itself, so the compound ends there. false: PUTFH accepts it and the first operation that uses the handle answers. The two give compounds of different lengths, which no accept set on one reply can express, so the cell states which its server does."
-    },
-
     "P_LAYOUT_WHOLE_FILE": {
       "kind": "policy",
       "key": "policies.layoutWholeFile",

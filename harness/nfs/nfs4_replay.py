@@ -103,7 +103,6 @@ LOCK_BYTES = 8
 TO_EOF = 0xffffffffffffffff
 
 NFS4_OK = 0
-E_STALE = dv.NFS4ERR_STALE
 E_DELAY = dv.NFS4ERR_DELAY
 E_GRACE = dv.NFS4ERR_GRACE
 E_DENIED = dv.NFS4ERR_DENIED
@@ -1189,17 +1188,6 @@ class Replayer:
         if tag == "SClose" and pair == {NFS4_OK, E_LOCKS_HELD}:
             self.caps_mismatch("closeFreesLocks",
                                f"expected {est}, got {ast}")
-        if tag == "SPutfh" and est == E_STALE and ast == NFS4_OK:
-            # The cell says its server refuses a stale handle at PUTFH and
-            # this one accepted it, leaving the refusal to the first use:
-            # the other conformant shape (policies.staleAtPutfh).  Only this
-            # direction is reconciled.  The reverse -- NFS4ERR_STALE where
-            # the model holds the object live -- is a divergence in what
-            # exists, not in where its absence is reported.
-            self.caps_mismatch(
-                "staleAtPutfh",
-                "model expected NFS4ERR_STALE at PUTFH, server accepted "
-                "the handle")
         if tag == "SOpen" and est == E_DELAY and ast == NFS4_OK:
             self.caps_mismatch(
                 "conflictDelays",

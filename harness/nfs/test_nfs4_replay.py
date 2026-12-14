@@ -24,7 +24,8 @@ from deviations import (Finding, NFS4_OK, NFS4ERR_BAD_STATEID,  # noqa: E402
                         NFS4ERR_OPENMODE, NFS4ERR_EXPIRED,
                         NFS4ERR_STALE_STATEID, NFS4ERR_STALE_CLIENTID,
                         NFS4ERR_BADNAME, NFS4ERR_OLD_STATEID,
-                        NFS4ERR_BAD_SEQID, NFS4ERR_BADHANDLE)
+                        NFS4ERR_BAD_SEQID, NFS4ERR_BADHANDLE,
+                        NFS4ERR_STALE)
 from itf import Divergence, TraceFormatError  # noqa: E402
 
 
@@ -489,6 +490,100 @@ class TestStateid(unittest.TestCase):
         # codes against the wrong stateids are wrong.
         self.assertEqual(len(self.check([NFS4_OK, NFS4ERR_OLD_STATEID],
                                         [NFS4ERR_OLD_STATEID, NFS4_OK])), 1)
+
+
+class StaleAndBadFilehandle(unittest.TestCase):
+    """A PUTFH of a handle whose object is gone is NFS4ERR_STALE, and one of
+    bytes no server issued is NFS4ERR_BADHANDLE (RFC 8881 15.1.2.7 and
+    15.1.2.1).  The stale handle must be the one the server issued while the
+    object lived; the bad one must be refused for what it is and not for its
+    length.  Where a stale handle is refused -- at PUTFH or at its first use
+    -- is the server's choice, and the model says so with PUTFH's own
+    stAccept, not with a capability."""
+
+    FH = b"\x01" + b"h" * 27
+
+    @staticmethod
+    def putfh_arg(wire):
+        u = r4.c4.Unpacker(wire)
+        op = u.uint32()
+        fh = u.opaque_var()
+        u.done()
+        return op, fh
+
+    def test_a_stale_putfh_sends_the_handle_the_server_issued(self):
+        r = make_replayer(fh={7: self.FH})
+        self.assertEqual(
+            self.putfh_arg(r.encode_op({"tag": "RPutfh", "value": 7})),
+            (r4.c4.OP_PUTFH, self.FH))
+
+    def test_a_bad_putfh_sends_the_bad_handle(self):
+        r = make_replayer(fh={7: self.FH})
+        self.assertEqual(
+            self.putfh_arg(r.encode_op({"tag": "RPutfhBad", "value": ()})),
+            (r4.c4.OP_PUTFH, r4.BAD_FH))
+
+    def test_the_bad_handle_can_only_be_refused_as_a_bad_handle(self):
+        # Empty is NOFILEHANDLE to knfsd, over NFS4_FHSIZE is a decode error,
+        # and a leading 1 is a version-1 knfsd handle, which is STALE when it
+        # names no export.  It is not the dry-run placeholder either.
+        self.assertTrue(0 < len(r4.BAD_FH) <= 128)
+        self.assertNotEqual(r4.BAD_FH[0], 1)
+        self.assertNotEqual(r4.BAD_FH, make_replayer(dry=True).real_fh(99))
+
+    def check(self, want, accept, got, op="RPutfh", r=None):
+        mism = []
+        (r or make_replayer()).check_result(
+            {"tag": "SPutfh", "value": {"st": want, "stAccept": accept}},
+            {"status": got}, {"cur": None, "saved": None}, mism,
+            {"tag": op, "value": 7})
+        return mism
+
+    def test_a_refusal_at_putfh_is_accepted_and_ends_the_comparison(self):
+        # The model predicts PUTFH OK and the refusal at the next operation;
+        # a server that refuses at PUTFH answers one result fewer, and the
+        # accepted status is what waives the compound's length and status.
+        r = make_replayer()
+        self.assertEqual(
+            self.check(NFS4_OK, [NFS4_OK, NFS4ERR_STALE], NFS4ERR_STALE,
+                       r=r), [])
+        self.assertEqual(r.tol_status, 1)
+        r = make_replayer()
+        self.assertEqual(
+            self.check(NFS4_OK, [NFS4_OK, NFS4ERR_BADHANDLE],
+                       NFS4ERR_BADHANDLE, "RPutfhBad", r=r), [])
+        self.assertEqual(r.tol_status, 1)
+
+    def test_a_server_that_defers_the_refusal_matches_the_model(self):
+        r = make_replayer()
+        self.assertEqual(
+            self.check(NFS4_OK, [NFS4_OK, NFS4ERR_STALE], NFS4_OK, r=r), [])
+        self.assertEqual(r.tol_status, 0)
+
+    def test_matching_bad_handle_refusals_are_no_finding(self):
+        self.assertEqual(
+            self.check(NFS4ERR_BADHANDLE, [NFS4ERR_BADHANDLE],
+                       NFS4ERR_BADHANDLE, "RPutfhBad"), [])
+
+    def test_stale_for_a_handle_the_model_holds_live_is_a_finding(self):
+        mism = self.check(NFS4_OK, [NFS4_OK], NFS4ERR_STALE)
+        self.assertEqual(len(mism), 1)
+        self.assertEqual((mism[0].op, mism[0].kind), ("SPutfh", "status"))
+
+    def test_an_accepted_bad_handle_is_a_finding(self):
+        mism = self.check(NFS4ERR_BADHANDLE, [NFS4ERR_BADHANDLE], NFS4_OK,
+                          "RPutfhBad")
+        self.assertEqual(len(mism), 1)
+        self.assertEqual((mism[0].expected, mism[0].actual),
+                         (NFS4ERR_BADHANDLE, NFS4_OK))
+
+    def test_the_two_refusals_are_not_interchangeable(self):
+        self.assertEqual(
+            len(self.check(NFS4_OK, [NFS4_OK, NFS4ERR_STALE],
+                           NFS4ERR_BADHANDLE)), 1)
+        self.assertEqual(
+            len(self.check(NFS4_OK, [NFS4_OK, NFS4ERR_BADHANDLE],
+                           NFS4ERR_STALE, "RPutfhBad")), 1)
 
 
 class KN11Scope(unittest.TestCase):

@@ -47,11 +47,14 @@ v4:SDestroySession:NOT_ONLY_OP
 v4:SDestroySession:OK
 v4:SExchangeId:OK
 v4:SFreeStateid:LOCKS_HELD
+v4:SGetattr:BADHANDLE
 v4:SGetattr:OK
+v4:SGetattr:STALE
 v4:SGetattrWide:OK
 v4:SGetdeviceinfo:NOTSUPP
 v4:SGetfh:NOFILEHANDLE
 v4:SGetfh:OK
+v4:SGetfh:STALE
 v4:SGetxattr:NOXATTR
 v4:SGetxattr:OK
 v4:SIoAdvise:OK
@@ -84,6 +87,7 @@ v4:SLookup:SYMLINK
 v4:SLookupp:NOENT
 v4:SLookupp:NOTDIR
 v4:SLookupp:OK
+v4:SLookupp:STALE
 v4:SLookupp:SYMLINK
 v4:SNverify:OK
 v4:SNverify:SAME
@@ -108,7 +112,6 @@ v4:SOpenDowngrade:INVAL
 v4:SOpenDowngrade:OK
 v4:SPutfh:BADHANDLE
 v4:SPutfh:OK
-v4:SPutfh:STALE
 v4:SPutrootfh:OK
 v4:SRead:INVAL
 v4:SRead:ISDIR
@@ -119,6 +122,7 @@ v4:SRead:WRONG_TYPE
 v4:SReadPlus:OK
 v4:SReaddir:NOTDIR
 v4:SReaddir:OK
+v4:SReaddir:STALE
 v4:SReaddir:SYMLINK
 v4:SReadlink:INVAL
 v4:SReadlink:OK

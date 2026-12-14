@@ -32,7 +32,6 @@ module nfs4Default {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -66,7 +65,6 @@ module nfs4V40 {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -100,7 +98,6 @@ module nfs4V41 {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -156,7 +153,6 @@ module nfs4Memfs42 {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -194,7 +190,6 @@ module nfs4Memfs42Deleg {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -227,7 +222,6 @@ module nfs4Memfs41Deleg {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -260,7 +254,6 @@ module nfs4Memfs41 {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -293,7 +286,6 @@ module nfs4Memfs40 {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -331,7 +323,6 @@ module nfs4Pnfs42 {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -364,7 +355,6 @@ module nfs4Pnfs41 {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -399,7 +389,6 @@ module nfs4PnfsMandatory {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which
@@ -435,7 +424,6 @@ module nfs4AllMandatory {
         P_CLOSE_FREES_LOCKS = true,
         P_LAYOUT_WHOLE_FILE = true,
         P_ROOT_EXPORT = false,
-        P_STALE_AT_PUTFH = true,
         // The run instances are the RFC-first ones: no deviation enabled and
         // no tolerance relaxed.  The corpus is generated from the cell
         // modules tools/mkconfig.js renders out of chimera's configs, which

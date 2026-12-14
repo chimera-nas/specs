@@ -231,17 +231,6 @@ module nfs4ops {
         // Both are conformant and both are served by chimera, so the cell picks
         // one and the corpus tests exactly that shape.
         rootExport: bool,
-        // discretion: where a filehandle whose object is gone is refused.
-        // NFS4ERR_STALE is in PUTFH's own error set (RFC 7530 13.2 / RFC 8881
-        // 15.2) and is equally the error of any operation that uses the
-        // handle ("the file referred to by that filehandle no longer
-        // exists", RFC 8881 15.1.2.7), so a server may validate the handle
-        // when it is presented or leave that to the first use.  true: PUTFH
-        // itself answers NFS4ERR_STALE and the compound ends there.  false:
-        // PUTFH succeeds and the next operation answers it (fhGate).  The two
-        // give compounds of different lengths, which no accept set on one
-        // reply can express, so the cell picks one.
-        staleAtPutfh: bool,
         // The known divergences the implementation under test still carries
         // (nfs4.qnt's DEVS, bound from the cell's config).  Carried here
         // because Caps is the one thing every evaluation step already has in
@@ -285,6 +274,12 @@ module nfs4ops {
     // exported root IS the namespace root.  Chosen inside the harness's ino
     // table (V4_MAX_INOS) and far above anything a trace allocates.
     pure val PSEUDO_INO: Ino = 4095
+
+    // The current filehandle after a 4.0 PUTFH accepted bytes that are not a
+    // filehandle (see opPutfhBad).  Not an inode: fhGate refuses it with
+    // NFS4ERR_BADHANDLE before anything looks it up, and fsLive is false for
+    // it, so an operation that skips fhGate still finds no object there.
+    pure val BAD_FH_INO: Ino = -2
 
     // ------------------------------------------------------------------
     // Request / reply shapes
@@ -410,13 +405,13 @@ module nfs4ops {
 
     type OpRes =
         | SPutrootfh({ st: int })
-        | SPutfh({ st: int })
+        | SPutfh({ st: int, stAccept: Set[int] })
         | SGetfh({ st: int, ino: Ino })
         | SSavefh({ st: int })
         | SGetattrWide({ st: int, stAccept: Set[int] })
         | SSecinfo({ st: int, stAccept: Set[int] })
         | SBindConnToSession({ st: int })
-        | SRestorefh({ st: int })
+        | SRestorefh({ st: int, stAccept: Set[int] })
         | SLookup({ st: int, child: Ino, stAccept: Set[int] })
         | SLookupp({ st: int, parent: Ino, stAccept: Set[int] })
         | SGetattr({ st: int, attrs: AttrSnap })
@@ -689,14 +684,18 @@ module nfs4ops {
         }
 
     // Shared filehandle gate: NOFILEHANDLE when unset (RFC 7530 13.1.2.5),
-    // STALE when the object has been removed (RFC 7530 13.1.2.7).  This is
-    // the check at the op that uses the handle.  A handle that was already
-    // stale when PUTFH presented it gets here only where PUTFH defers
-    // (Caps.staleAtPutfh false, R-CORE-102); one whose object is removed
-    // later in the same compound gets here on every server.
+    // STALE when the object has been removed (RFC 7530 13.1.2.7), BADHANDLE
+    // when a 4.0 PUTFH accepted bytes that are not a filehandle (RFC 7530
+    // 13.1.2.1).  This is the check at the op that uses the handle.  The
+    // model always predicts that a PUTFH of a stale or bad handle succeeds
+    // and leaves the refusal to here, the longer of the two conformant
+    // compounds; PUTFH's stAccept lists the refusal at PUTFH, the shorter
+    // one (R-CORE-102).  A handle whose object is removed later in the same
+    // compound gets here on every server.
     // Returns OK when the cfh is usable.
     pure def fhGate(a: Acc): int =
         if (a.cfh == -1) E_NOFILEHANDLE
+        else if (a.cfh == BAD_FH_INO) E_BADHANDLE
         // The pseudo-filesystem node above a named export exists and is a
         // usable directory; the model knows only that much about it.
         else if (a.cfh == PSEUDO_INO) OK
@@ -1147,24 +1146,40 @@ module nfs4ops {
     pure def opPutrootfh(a: Acc): Acc =
         emit(a.with("cfh", ROOT), SPutrootfh({ st: OK }))
 
-    // PUTFH (RFC 7530 16.20 / RFC 8881 18.19).  A handle whose object has
-    // been removed is NFS4ERR_STALE, here or at its first use: R-CORE-102
-    // leaves the position open and Caps.staleAtPutfh says which the cell's
-    // server does.  The pseudo-filesystem node is always there.
+    // A handle whose object has been removed: NFS4ERR_STALE is in the error
+    // lists of PUTFH, RESTOREFH and every operation that uses the current
+    // filehandle (RFC 7530 13.2 / RFC 8881 15.2), so a server may refuse it
+    // where it is presented or where it is first used (R-CORE-102).  The
+    // pseudo-filesystem node is always there.
+    pure def fhStale(a: Acc, i: Ino): bool =
+        i != PSEUDO_INO and i != -1 and not(fsLive(a.fs, i))
+
+    // PUTFH (RFC 7530 16.20 / RFC 8881 18.19).  A stale handle is accepted
+    // and refused at its first use (fhGate), with NFS4ERR_STALE here in the
+    // accept set: a server that refuses at PUTFH ends the compound one
+    // operation earlier, and both replayers then stop comparing the
+    // compound's length and status, which follow from that one answer.
     pure def opPutfh(a: Acc, i: Ino): Acc =
-        if (a.caps.staleAtPutfh and i != PSEUDO_INO and not(fsLive(a.fs, i)))
-            emit(a, SPutfh({ st: E_STALE }))
-        else emit(a.with("cfh", i), SPutfh({ st: OK }))
+        emit(a.with("cfh", i),
+             SPutfh({ st: OK,
+                      stAccept: if (fhStale(a, i)) Set(OK, E_STALE)
+                                else Set(OK) }))
 
     // PUTFH of something that is not a filehandle: NFS4ERR_BADHANDLE, "the
-    // current filehandle failed internal consistency checks" (RFC 8881
-    // 15.1.2.1).  The same section makes this PUTFH's error alone: "Once
-    // accepted as valid (by PUTFH), no subsequent status change can cause
-    // the filehandle to generate this error", so nothing is deferred and no
-    // other evaluator has an arm for it.  The current filehandle is left as
-    // it was; the compound ends here.
+    // current filehandle failed internal consistency checks" (RFC 7530
+    // 13.1.2.1 / RFC 8881 15.1.2.1).  From 4.1 it is PUTFH's error alone
+    // (RFC 8881 15.2 lists it for PUTFH and the callbacks only), so the
+    // compound ends here and the current filehandle is left as it was.  At
+    // 4.0, RFC 7530 13.2 lists it for nearly every operation that uses the
+    // current filehandle, so a server may accept the bytes and refuse them
+    // at the first use, as for a stale handle: the model predicts that
+    // longer compound and accepts the refusal at PUTFH.
     pure def opPutfhBad(a: Acc): Acc =
-        emit(a, SPutfh({ st: E_BADHANDLE }))
+        if (a.minor == 0)
+            emit(a.with("cfh", BAD_FH_INO),
+                 SPutfh({ st: OK, stAccept: Set(OK, E_BADHANDLE) }))
+        else
+            emit(a, SPutfh({ st: E_BADHANDLE, stAccept: Set(E_BADHANDLE) }))
 
     pure def opGetfh(a: Acc): Acc = {
         val g = fhGate(a)
@@ -1178,10 +1193,17 @@ module nfs4ops {
         else emit(a.with("sfh", a.cfh), SSavefh({ st: OK }))
     }
 
-    // RESTOREFH: sfh copied to cfh, sfh survives (RFC 7530 16.29.4).
+    // RESTOREFH: sfh copied to cfh, sfh survives (RFC 7530 16.29.4).  A
+    // saved handle whose object was removed since the SAVEFH may be refused
+    // here or at its first use, as at PUTFH (opPutfh).
     pure def opRestorefh(a: Acc): Acc =
-        if (a.sfh == -1) emit(a, SRestorefh({ st: E_RESTOREFH }))
-        else emit(a.with("cfh", a.sfh), SRestorefh({ st: OK }))
+        if (a.sfh == -1)
+            emit(a, SRestorefh({ st: E_RESTOREFH, stAccept: Set(E_RESTOREFH) }))
+        else
+            emit(a.with("cfh", a.sfh),
+                 SRestorefh({ st: OK,
+                              stAccept: if (fhStale(a, a.sfh)) Set(OK, E_STALE)
+                                        else Set(OK) }))
 
     // LOOKUP (RFC 7530 16.13 / RFC 8881 18.13): single component; cfh a
     // symlink -> NFS4ERR_SYMLINK, other non-directory -> NFS4ERR_NOTDIR.
@@ -4060,7 +4082,6 @@ emit(a,
           // The self-tests exercise the exported tree, never the namespace
           // above it, so they read as the root-export shape.
           rootExport: true,
-          staleAtPutfh: true,
           devs: Set(), tolHoleTracking: false,
           tolXattrChange: false,
           tolRenewLapsed: false, tolRflagsConfirm: false,

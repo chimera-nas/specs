@@ -61,15 +61,10 @@ module nfs4 {
     //    filesystem, with the pseudo-root above it).  The two shapes give
     //    LOOKUPP at ROOT different -- and both conformant -- answers; see
     //    Caps.rootExport and opLookupp.
-    //  - P_STALE_AT_PUTFH: PUTFH itself refuses a filehandle whose object is
-    //    gone with NFS4ERR_STALE (vs accepting it and leaving the refusal to
-    //    the first operation that uses it).  The two shapes give compounds
-    //    of different lengths; see Caps.staleAtPutfh and opPutfh.
     const P_CONFLICT_DELAYS: bool
     const P_CLOSE_FREES_LOCKS: bool
     const P_LAYOUT_WHOLE_FILE: bool
     const P_ROOT_EXPORT: bool
-    const P_STALE_AT_PUTFH: bool
 
     // Known divergences the implementation under test still carries, named by
     // the consumer's config rather than forgiven by the replay harness after
@@ -291,7 +286,6 @@ module nfs4 {
             closeFreesLocks: P_CLOSE_FREES_LOCKS,
             layoutWholeFile: P_LAYOUT_WHOLE_FILE,
             rootExport: P_ROOT_EXPORT,
-            staleAtPutfh: P_STALE_AT_PUTFH,
             // Threaded through Caps rather than passed beside it: every
             // evaluation step already carries Caps, so a deviating branch can
             // ask `hasDev(a, "...")` wherever the divergence actually is
@@ -1179,10 +1173,12 @@ module nfs4 {
 
     // PUTFH of a filehandle whose object is gone (NFS4ERR_STALE, RFC 7530
     // 13.1.2.7 / RFC 8881 15.1.2.7), followed by an operation that would use
-    // it.  Where the cell's server refuses at PUTFH (P_STALE_AT_PUTFH) the
-    // compound ends there and the second operation is never evaluated;
-    // where it defers, PUTFH succeeds and the second operation is the one
-    // refused -- GETATTR, GETFH, READDIR or LOOKUPP, each through fhGate.
+    // it.  The model predicts that PUTFH succeeds and the second operation
+    // is refused -- GETATTR, GETFH, READDIR or LOOKUPP, each through fhGate
+    // -- and PUTFH's accept set lets a server refuse at PUTFH instead, which
+    // ends the compound one operation earlier (opPutfh).  The second
+    // operation must use the current filehandle: one that did not would
+    // succeed in the model's compound and never run in the shorter one.
     // The handle is always one that was stale before the compound began: a
     // handle whose object is removed between its PUTFH and its use inside
     // one compound is not generated, because servers that hold the object
@@ -1205,9 +1201,12 @@ module nfs4 {
     }
 
     // PUTFH of bytes that are not a filehandle (NFS4ERR_BADHANDLE, RFC 7530
-    // 13.1.2.1 / RFC 8881 15.1.2.1).  The compound ends at the PUTFH on
-    // every server -- this error is PUTFH's alone -- so the GETATTR behind
-    // it is there to be not evaluated.
+    // 13.1.2.1 / RFC 8881 15.1.2.1).  From 4.1 the compound ends at the
+    // PUTFH -- the error is PUTFH's alone there -- and the GETATTR behind it
+    // is never evaluated.  At 4.0 a server may accept the bytes and refuse
+    // them at their first use, so the model predicts that the GETATTR
+    // answers NFS4ERR_BADHANDLE and accepts the refusal at PUTFH
+    // (opPutfhBad).
     action putfhBad = all {
         genReady,
         runC(withSess(anyReady, [ RPutfhBad, RGetattr ])),
