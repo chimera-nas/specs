@@ -102,7 +102,11 @@ Three things a naive replay would get wrong:
   capability pattern (NOTSUPP for a 4.2 op family, a delegation granted or
   withheld, DELAY-vs-block on a recall conflict, CLOSE frees-locks vs
   LOCKS_HELD, the EXCHANGE_ID pNFS flag) marks the trace not applicable and
-  it is reported as a SKIP, never a failure.
+  it is reported as a SKIP, never a failure.  One exception is configured
+  per cell: under the `pnfsMdsNoLayouts` tolerance a server that claims the
+  pNFS MDS role but offers no layouts on the exported file system (knfsd
+  does) is replayed, not skipped, and the model accepts its
+  NFS4ERR_LAYOUTUNAVAILABLE and NFS4ERR_NOENT answers.
 
 Two things the standards leave open are deliberately **not** asserted: a
 symlink's permission bits, and the mode of an EXCLUSIVE-created file before

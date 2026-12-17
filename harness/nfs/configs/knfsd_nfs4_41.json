@@ -2,9 +2,10 @@
   "family": "nfs4",
   "description": "The same Linux kernel server at NFSv4.1: sessions and the slot replay discipline, with none of the 4.2 data operations. Mirrors chimera's nfs4_memfs41 cell for features and policies.",
   "traceStem": "knfsd41",
-  // staleDirLinkFilehandleRegression, not staleFilehandleRegression: this
-  // server can still serve a removed regular file's handle just after its
-  // last CLOSE (see the scenario in quint/nfs/nfs4.qnt).
+  // staleDirLinkFilehandleRegression, not staleFilehandleRegression: before
+  // Linux 6.9 (CI runs 6.8) this server can still serve a removed regular
+  // file's handle just after its last CLOSE (see the scenario in
+  // quint/nfs/nfs4.qnt).
   "scenarios": [{"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
                 {"run": "testStateidRegression", "flavor": "step"},
                 {"run": "staleDirLinkFilehandleRegression", "flavor": "step"}],
@@ -34,6 +35,15 @@
   // Replaces S4-link-dir-notdir, which claimed knfsd answers NFS4ERR_NOTDIR
   // there; measured against the kvm-test-base guest, it answers ISDIR, which
   // is what the model already predicts.
+
+  // pnfsMdsNoLayouts: this server advertises the pNFS MDS role whenever it
+  // is built with pNFS, but the ext4 export offers no layouts, so LAYOUTGET
+  // answers NFS4ERR_LAYOUTUNAVAILABLE and GETDEVICEINFO NFS4ERR_NOENT where
+  // the model says NFS4ERR_NOTSUPP.  Both are conformant (RFC 8881 13.1,
+  // 18.43.3).  Without it every trace stops at EXCHANGE_ID.
+  "tolerances": {
+    "pnfsMdsNoLayouts": true
+  },
 
   "policies": {
     // This cell is a ROOT export: run_nfs_mbt.sh gives ganesha

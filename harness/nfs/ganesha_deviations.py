@@ -17,7 +17,7 @@ anything.  Moved, with the id that replaced them:
   GD-7          -> G4-setattr-share-denied
   GD-9          -> T_LINK_REFUSAL tolerance    (shared with knfsd)
   GD-10         -> T_RENEW_LAPSED tolerance    (shared with knfsd)
-  GD-12         -> G4-exchange-id-no-confirmed-r
+  GD-12         -> nothing: the replayer read the wrong CONFIRMED_R bit
   GD-13 (type)  -> G4-open-type-before-exist
   GD-17         -> T_RFLAGS_CONFIRM tolerance
   GD-18         -> T_WIDE_ATTR_REFUSAL tolerance

@@ -259,6 +259,13 @@ module nfs4ops {
         // attribute combination it cannot satisfy, and the wide GETATTR asks
         // for all of them.  See opGetattrWide.
         tolWideAttrRefusal: bool,
+        // TOLERANCE (not a deviation): the server advertises the pNFS MDS role
+        // (RFC 8881 13.1) but the file system under test has no layouts, so
+        // LAYOUTGET is NFS4ERR_LAYOUTUNAVAILABLE (18.43.3) and an unknown
+        // device id NFS4ERR_NOENT.  Read only where pnfs is false.  See
+        // opLayoutget and opGetdeviceinfo; the harness reads it for the
+        // EXCHANGE_ID flag.
+        tolPnfsMdsNoLayouts: bool,
     }
 
     // Did the cell's config enable this deviation?
@@ -486,7 +493,7 @@ module nfs4ops {
                        stAccept: Set[int] })
         | SLayoutreturn({ st: int, present: bool, seq: int })
         | SLayoutcommit({ st: int, newSizeBlocks: int })
-        | SGetdeviceinfo({ st: int })
+        | SGetdeviceinfo({ st: int, stAccept: Set[int] })
         | SAllocate({ st: int })
         | SDeallocate({ st: int })
         // SEEK is the one place in this model where the STANDARD permits
@@ -1942,19 +1949,16 @@ module nfs4ops {
                                   confirmedR: false, pnfsMds: false }))
         else {
             val r = applyExchangeId(a.sdb, ar.ownerSym, ar.verfSym)
-            emit((if (r.confirmedR and
-                      hasDev(a.caps, "G4-exchange-id-no-confirmed-r"))
-                      hitDev(a, "G4-exchange-id-no-confirmed-r") else a)
-                     .with("sdb", r.sdb2),
+            emit(a.with("sdb", r.sdb2),
                  SExchangeId({ st: OK, client: r.clientid, csSeq: r.csSeq,
-                               // G4-exchange-id-no-confirmed-r: RFC 8881
-                               // 18.35.4 sets EXGID4_FLAG_CONFIRMED_R for a
-                               // repeat EXCHANGE_ID of a confirmed
-                               // owner+verifier; NFS-Ganesha returns the same
-                               // client id with the flag clear.
-                               confirmedR: r.confirmedR and
-                                   not(hasDev(a.caps,
-                                       "G4-exchange-id-no-confirmed-r")),
+                               // RFC 8881 18.35.4: a repeat EXCHANGE_ID of a
+                               // confirmed owner+verifier answers with
+                               // EXCHGID4_FLAG_CONFIRMED_R set.  Linux nfsd
+                               // and NFS-Ganesha both do; ganesha once looked
+                               // as if it did not, which was the replayer
+                               // reading 0x40000000 (the client's UPD flag)
+                               // instead of 0x80000000.
+                               confirmedR: r.confirmedR,
                                // EXCHGID4_FLAG_USE_PNFS_MDS vs USE_NON_PNFS
                                // per the capability profile.
                                pnfsMds: a.caps.pnfs }))
@@ -3253,7 +3257,16 @@ emit(a,
         val nores = { st: OK, sid: -1, seq: 0, lo: 0, hi: 0,
                       stAccept: Set(OK) }
         if (a.minor < 1) emit(a, SLayoutget(nores.with("st", E_OP_ILLEGAL).with("stAccept", Set(E_OP_ILLEGAL))))
-        else if (not(a.caps.pnfs)) emit(a, SLayoutget(nores.with("st", E_NOTSUPP).with("stAccept", Set(E_NOTSUPP))))
+        // T_PNFS_MDS_NO_LAYOUTS: an MDS whose file system offers no layouts
+        // MUST answer NFS4ERR_LAYOUTUNAVAILABLE (RFC 8881 18.43.3).  The
+        // generator only reaches this arm with a live regular file and the
+        // anonymous stateid (pnfsNotsupp), so nothing earlier can refuse it.
+        else if (not(a.caps.pnfs))
+            emit(a, SLayoutget(nores.with("st", E_NOTSUPP)
+                .with("stAccept",
+                      if (a.caps.tolPnfsMdsNoLayouts)
+                          Set(E_NOTSUPP, E_LAYOUTUNAVAILABLE)
+                      else Set(E_NOTSUPP))))
         else {
             val g = fhGate(a)
             if (g != OK) emit(a, SLayoutget(nores.with("st", g).with("stAccept", Set(g))))
@@ -3394,9 +3407,18 @@ emit(a,
     }
 
     pure def opGetdeviceinfo(a: Acc): Acc =
-        if (a.minor < 1) emit(a, SGetdeviceinfo({ st: E_OP_ILLEGAL }))
-        else if (not(a.caps.pnfs)) emit(a, SGetdeviceinfo({ st: E_NOTSUPP }))
-        else emit(a, SGetdeviceinfo({ st: OK }))
+        if (a.minor < 1)
+            emit(a, SGetdeviceinfo({ st: E_OP_ILLEGAL,
+                                     stAccept: Set(E_OP_ILLEGAL) }))
+        // T_PNFS_MDS_NO_LAYOUTS: an MDS that never issued a layout knows no
+        // device id, so it answers NFS4ERR_NOENT (RFC 8881 15.2) instead.
+        else if (not(a.caps.pnfs))
+            emit(a, SGetdeviceinfo({ st: E_NOTSUPP,
+                                     stAccept:
+                                         if (a.caps.tolPnfsMdsNoLayouts)
+                                             Set(E_NOTSUPP, E_NOENT)
+                                         else Set(E_NOTSUPP) }))
+        else emit(a, SGetdeviceinfo({ st: OK, stAccept: Set(OK) }))
 
     // ------------------------------------------------------------------
     // NFSv4.2 ops (each individually optional; NFS4ERR_NOTSUPP when the
@@ -4082,7 +4104,7 @@ emit(a,
           devs: Set(), tolHoleTracking: false,
           tolXattrChange: false,
           tolRenewLapsed: false, tolRflagsConfirm: false,
-          tolWideAttrRefusal: false }
+          tolWideAttrRefusal: false, tolPnfsMdsNoLayouts: false }
 
     // Evaluate a whole COMPOUND.  reqTag identifies the request for the
     // 4.1 SEQUENCE replay/false-retry classification.

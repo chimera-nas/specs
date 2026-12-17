@@ -425,9 +425,71 @@ KN_24_EXCL_EXIST_BEFORE_SHARE = Deviation(
     actual_status=(NFS4ERR_EXIST,),
 )
 
+# KN-26: BIND_CONN_TO_SESSION that asks to change the channels of the
+# connection it arrives on.  RFC 8881 18.34.3: on a connection already
+# associated with the session the operation "has no effect, and the server
+# MUST respond with NFS4_OK, unless the client is demanding changes to the set
+# of channels the connection is associated with.  If so, the server MUST
+# return NFS4ERR_INVAL."  The replayer sends every BIND_CONN on the very
+# connection that made the session, so that is the case every one of them
+# is in.  knfsd answers by the book (nfsd4_match_existing_connection): FORE
+# on a connection that also carries the backchannel, BACK on any connection
+# (the fore association cannot be dropped), BACK_OR_BOTH on one with no
+# backchannel are all INVAL.  The model has no per-connection channel state,
+# answers OK for each of the four legal directions -- as NFS-Ganesha and
+# chimera do -- and leaves the connection untouched either way, so a refused
+# bind costs the trace nothing.
+KN_26_BINDCONN_CHANNEL_CHANGE = Deviation(
+    id="KN-26-bindconn-channel-change",
+    verdict=MODEL,
+    spec="RFC 8881 18.34.3 (a BIND_CONN_TO_SESSION that demands a change to "
+         "an already-bound connection's channels is NFS4ERR_INVAL)",
+    summary="BIND_CONN_TO_SESSION for a legal direction is INVAL to knfsd "
+            "where the model says OK",
+    root_cause="nfsd4_match_existing_connection answers INVAL when the "
+               "requested direction would change the connection's channels; "
+               "the model tracks no per-connection channel state",
+    candidate_fix="give the session a connection record (the channels the "
+                  "creating connection carries, and what a successful "
+                  "FORE_OR_BOTH adds), predict INVAL for a demanded change, "
+                  "and let ganesha and chimera carry the OK as deviations",
+    ops=("SBindConnToSession",),
+    expected_status=(NFS4_OK,),
+    actual_status=(NFS4ERR_INVAL,),
+)
+
+
+# KN-27: DESTROY_CLIENTID that follows SEQUENCE but is not the last operation.
+# RFC 8881 18.50.3 lets a SEQUENCE precede it and puts the "only operation"
+# rule on the unprefixed form alone; it says nothing against operations after
+# it.  The model borrows DESTROY_SESSION's last-operation rule (18.37.3) and
+# answers NFS4ERR_NOT_ONLY_OP.  knfsd has no position rule for it (the only
+# NOT_ONLY_OP check is for a first op outside a session), so it runs the
+# operation and, the client still owning the session the compound arrived on,
+# answers NFS4ERR_CLIENTID_BUSY -- what 18.50.3 requires for that case.
+KN_27_DESTROY_CLIENTID_POSITION = Deviation(
+    id="KN-27-destroy-clientid-position",
+    verdict=MODEL,
+    spec="RFC 8881 18.50.3 (SEQUENCE may precede DESTROY_CLIENTID; the "
+         "only-operation rule is for the unprefixed form)",
+    summary="a non-final DESTROY_CLIENTID after SEQUENCE is CLIENTID_BUSY to "
+            "knfsd where the model says NOT_ONLY_OP",
+    root_cause="the model applies DESTROY_SESSION's last-operation rule to "
+               "DESTROY_CLIENTID, which 18.50.3 does not state",
+    candidate_fix="drop the position guard for the SEQUENCE-prefixed "
+                  "DESTROY_CLIENTID in opDestroyClientid, after checking "
+                  "ganesha and chimera",
+    ops=("SDestroyClientid",),
+    expected_status=(NFS4ERR_NOT_ONLY_OP,),
+    actual_status=(NFS4ERR_CLIENTID_BUSY,),
+    reconcilable=True,
+)
+
 
 NFS4 = Registry("knfsd/nfs4", [
     KN_24_EXCL_EXIST_BEFORE_SHARE,
+    KN_26_BINDCONN_CHANNEL_CHANGE,
+    KN_27_DESTROY_CLIENTID_POSITION,
     KN_1_NAME_HANDLING,
     KN_7_UNCONFIRMED_OPEN_LOST,
     KN_10_SHARE,

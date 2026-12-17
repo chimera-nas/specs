@@ -4,7 +4,6 @@
   "traceStem": "ganesha40",
 
   "deviationsOff": [
-    "G4-exchange-id-no-confirmed-r",
     "G4-bindconn-direction-accepted",
     // No sessions at 4.0: a compound cannot be outside one, and
     // BIND_CONN_TO_SESSION is answered NFS4ERR_OP_ILLEGAL before the

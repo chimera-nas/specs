@@ -203,6 +203,10 @@ NFS4_UINT64_MAX = 0xffffffffffffffff
 OPEN4_RESULT_CONFIRM = 2
 
 CREATE_SESSION4_FLAG_CONN_BACK_CHAN = 1
+# ca_maxresponsesize_cached asked for on both channels (enc_create_session).
+# A server may grant less (RFC 8881 18.36.3); the replayer reads the grant
+# back from the CREATE_SESSION reply.
+SESSION_MAXRESP_CACHED = 65536
 EXCHGID4_FLAG_USE_PNFS_MDS = 0x20000
 
 ANON_STATEID = (0, b"\0" * 12)
@@ -556,7 +560,7 @@ def enc_create_session(clientid, seq, back_chan, cb_program=0x40000000):
         p.uint32(0)                   # headerpadsize
         p.uint32(1048576)             # maxrequestsize
         p.uint32(1048576)             # maxresponsesize
-        p.uint32(65536)               # maxresponsesize_cached
+        p.uint32(SESSION_MAXRESP_CACHED)  # maxresponsesize_cached
         p.uint32(16)                  # maxoperations
         p.uint32(32)                  # maxrequests
         p.uint32(0)                   # no rdma_ird
@@ -1354,6 +1358,26 @@ DECODERS = {
 }
 
 
+def _mask_seq_status_flags(raw, tag, results):
+    """`raw` with SEQUENCE's sr_status_flags zeroed.
+
+    A replayed request is answered from the slot's reply cache, but the
+    SEQUENCE result at the front of it is not cached by every server: the
+    Linux server re-encodes it (nfsd4_enc_sequence_replay) and recomputes
+    the flags, which describe the client's callback path and lease NOW
+    (RFC 8881 18.46.3).  They legitimately change between a request and its
+    retransmission -- knfsd marks a session with no backchannel CB_PATH_DOWN
+    some time after CREATE_SESSION -- so a replay comparison that wants the
+    cache honoured must not count them."""
+    if not results or results[0].get("op") != OP_SEQUENCE \
+            or results[0]["status"] != NFS4_OK:
+        return raw
+    # status, tag<len, bytes, pad>, resarray length, then the first result:
+    # opnum, status, sessionid, seqid, slotid, highest, target, flags.
+    off = 4 + 4 + ((len(tag) + 3) & ~3) + 4 + 4 + 4 + 16 + 4 * 4
+    return raw[:off] + b"\0\0\0\0" + raw[off + 4:]
+
+
 class Nfs4Client:
     """NFSv4 COMPOUND transport with backchannel awareness.
 
@@ -1583,4 +1607,5 @@ class Nfs4Client:
                 f"{e}; compound status {status}, nres {nres}, "
                 f"decoded {seen}, reply {raw.hex()}") from None
         return {"status": status, "tag": rtag, "results": results,
-                "raw": raw}
+                "raw": raw, "stable": _mask_seq_status_flags(raw, rtag,
+                                                             results)}
