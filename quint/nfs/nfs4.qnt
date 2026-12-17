@@ -626,10 +626,12 @@ module nfs4 {
 
     // Layouts do not pin their file (see pinnedInos), so one can outlive the
     // inode it describes.  Such a layout is unusable for generation: reaching
-    // it means a PUTFH of a removed ino, and the model deliberately leaves the
-    // position of that STALE open -- PUTFH may report it or defer to the first
-    // use (R-CORE-102) -- so the generator must not present one.  A layout on
-    // a file that is still open but has lost its last link is held back too:
+    // it means a PUTFH of a removed ino that a layout still names, and
+    // whether that filehandle is stale is the server's choice -- one that
+    // reaped the file at its last close refuses it, one that counts the
+    // layout as a reference to the file still serves it -- so the generator
+    // must not present one (staleInos leaves those inodes out too).  A layout
+    // on a file that is still open but has lost its last link is held back too:
     // RFC 8881 12.5.5 lets a server recall it at the REMOVE, at the last close
     // or never (layoutUncertain), and those choices leave different layout
     // state behind.  Nothing is held back because some server gets it wrong.
@@ -637,6 +639,16 @@ module nfs4 {
         sdb.layouts.keys().filter(s =>
             clientUsable(sdb.layouts.get(s).client) and
             not(layoutUncertain(fs, sdb, s)))
+
+    // Inodes whose filehandle every server must refuse as stale: the object
+    // was removed and reaped (fs.removed; nextIno never hands a number out
+    // twice, so a removed ino stays removed), and no layout still names it.
+    // An unlinked file that is still open or delegated is not here at all --
+    // it is live until its last pin goes (pinnedInos) -- and one a layout
+    // names is left out because servers differ on it (usableLayouts).
+    def staleInos: Set[Ino] =
+        fs.removed.exclude(
+            sdb.layouts.keys().map(s => sdb.layouts.get(s).file))
 
     // Opens a LAYOUTGET may be issued through: not one on a file with no
     // links left, for the reason usableLayouts gives (see opLayoutget).
@@ -1157,6 +1169,44 @@ module nfs4 {
             nondet c = oneOf(sdb.clients.keys())
             runC([ RRenew(c) ])
         },
+    }
+
+    // PUTFH of a filehandle whose object is gone (NFS4ERR_STALE, RFC 7530
+    // 13.1.2.7 / RFC 8881 15.1.2.7), followed by an operation that would use
+    // it.  The model predicts that PUTFH succeeds and the second operation
+    // is refused -- GETATTR, GETFH, READDIR or LOOKUPP, each through fhGate
+    // -- and PUTFH's accept set lets a server refuse at PUTFH instead, which
+    // ends the compound one operation earlier (opPutfh).  The second
+    // operation must use the current filehandle: one that did not would
+    // succeed in the model's compound and never run in the shorter one.
+    // The handle is always one that was stale before the compound began: a
+    // handle whose object is removed between its PUTFH and its use inside
+    // one compound is not generated, because servers that hold the object
+    // referenced for the length of the compound answer it differently.
+    //
+    // Drawn only by stepFilehandle, as putfhBad is (see testStateid for why
+    // an action does not join an existing flavour's list).
+    action putfhStale = all {
+        genReady,
+        staleInos.size() > 0,
+        {
+            nondet o = oneOf(staleInos)
+            nondet w = oneOf(0.to(3))
+            val use = if (w == 0) RGetattr
+                      else if (w == 1) RGetfh
+                      else if (w == 2) RReaddir
+                      else RLookupp
+            runC(withSess(anyReady, [ RPutfh(o), use ]))
+        },
+    }
+
+    // PUTFH of bytes that are not a filehandle (NFS4ERR_BADHANDLE, RFC 7530
+    // 13.1.2.1 / RFC 8881 15.1.2.1).  The compound ends at the PUTFH at
+    // every minor version and the GETATTR behind it is never evaluated
+    // (opPutfhBad says why 4.0 is no exception).
+    action putfhBad = all {
+        genReady,
+        runC(withSess(anyReady, [ RPutfhBad, RGetattr ])),
     }
 
     // RESTOREFH (RFC 7530 16.31 / RFC 8881 18.30): with a SAVEFH earlier in
@@ -2565,6 +2615,26 @@ module nfs4 {
         nsBindConnToSession,
     }
 
+    // The namespace workload with invalid filehandles mixed in:
+    // stepNamespaceBody creates and removes objects, which is what makes a
+    // filehandle stale, and putfhStale and putfhBad present what it leaves
+    // behind.  putfhStale is listed twice because it is the one with variety
+    // -- which object went, and which operation follows -- though it cannot
+    // be drawn at all until something has been removed and reaped, so a walk
+    // still presents more bad handles than stale ones; a bad handle is the
+    // same compound every time.  openConfirm is here because a file is
+    // reaped only once its last open is closed, closeOpen needs a confirmed
+    // open, and stepNamespaceBody draws closeOpen but never openConfirm:
+    // without it no file opened in a 4.0 walk is ever closed.  Opens are
+    // still rare in a 4.0 walk, so staleFilehandleRegression is what
+    // presents a removed regular file there.  A flavour of its own, for the
+    // reason stepStateidBody gives.
+    action stepFilehandleBody = any {
+        stepNamespaceBody, stepNamespaceBody, stepNamespaceBody,
+        stepNamespaceBody, stepNamespaceBody,
+        putfhStale, putfhStale, putfhBad, openConfirm,
+    }
+
     // Delegation lifecycle: grants, cross-client conflicts (recall +
     // NFS4ERR_DELAY), returns and retried opens.  Both clients collide on
     // the small NAMES set, so A-holds/B-breaks sequences arise routinely;
@@ -2714,6 +2784,7 @@ module nfs4 {
     action stepState     = if (reclaimPending) reclaimFirst else stepStateBody
     action stepStateid   = if (reclaimPending) reclaimFirst else stepStateidBody
     action stepNamespace = if (reclaimPending) reclaimFirst else stepNamespaceBody
+    action stepFilehandle = if (reclaimPending) reclaimFirst else stepFilehandleBody
     action stepDeleg     = if (reclaimPending) reclaimFirst else stepDelegBody
     action stepData      = if (reclaimPending) reclaimFirst else stepDataBody
     action stepTypes     = if (reclaimPending) reclaimFirst else stepTypesBody
@@ -2885,6 +2956,80 @@ module nfs4 {
             .then(runC(withSess(0, [RTestStateid([
                 SelRef({sid: 0, kind: KOpen, argSeq: 0}),
                 SelRef({sid: 0, kind: KOpen, argSeq: 2})])])))
+
+    // Filehandles a server must refuse, in one fixed trace: a directory, a
+    // symbolic link and a regular file are created and removed, and each
+    // handle is presented again (NFS4ERR_STALE), the file's to GETATTR and
+    // READDIR and the directory's to LOOKUPP as well; then bytes that never
+    // were a filehandle (NFS4ERR_BADHANDLE), and last the root's own handle,
+    // to see that the refusals left the server serving.  The file is opened,
+    // confirmed at 4.0, its delegation returned where the cell serves one,
+    // and closed before its name goes, so no state pins it: a file deleted
+    // while a client still holds its handle is the common case, and servers
+    // treat it apart from a directory.  A cell without a stepFilehandle
+    // batch draws no invalid filehandle from any walk, so the shapes are
+    // exported deterministically.  staleDirLinkFilehandleRegression below
+    // is the same without the regular file.
+    run staleFilehandleRegression =
+        staleDirAndLink
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: 1, claim: OCNull("sf"),
+                       how: HGuarded({mode: 420}), access: 3, deny: 0}),
+                RGetfh])))
+            .then({
+                val ds = sdb.delegs.keys().filter(s => sdb.delegs.get(s).file == 3)
+                val ret = if (ds.size() == 0) []
+                          else [RDelegreturn({sid: ds.fold(-1, (_, s) => s),
+                                              kind: KDeleg, argSeq: 0})]
+                if (MINOR == 0)
+                    runC([RPutfh(3), ROpenConfirm({sid: 0, oseq: 2})].concat(ret))
+                else runC(withSess(0, [RPutfh(3), RGetattr].concat(ret)))
+            })
+            .then(runC(withSess(0, [RPutfh(3),
+                RClose({sid: 0, argSeq: 0, oseq: 3})])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sf")])))
+            .expect(staleInos == Set(1, 2, 3))
+            .then(runC(withSess(0, [RPutfh(3), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(3), RReaddir])))
+            .then(staleFilehandleEnd)
+
+    // staleFilehandleRegression without the regular file, for a server that
+    // still serves a regular file's handle for a moment after its last CLOSE
+    // and its REMOVE.  knfsd is one: its threads are kernel threads, so the
+    // final fput of the file it held for the OPEN is put off to a workqueue
+    // (fs/file_table.c), and REMOVE does not wait for it on a local file
+    // system.  Until it runs, the inode is still cached and the handle still
+    // decodes, so whether the GETATTR after the REMOVE gets NFS4ERR_STALE
+    // depends on timing.  A directory and a symbolic link are never opened,
+    // so their handles are stale as soon as their names go.
+    run staleDirLinkFilehandleRegression =
+        staleDirAndLink
+            .expect(staleInos == Set(1, 2))
+            .then(staleFilehandleEnd)
+
+    // The start of both stale-filehandle scenarios: a directory and a
+    // symbolic link are created and removed, and each handle is presented
+    // again (NFS4ERR_STALE).
+    action staleDirAndLink =
+        coverageBootRun
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FDir, name: "sd", mode: 493, target: ""}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FLnk, name: "sl", mode: 511, target: "t"}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sd")])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sl")])))
+            .then(runC(withSess(0, [RPutfh(1), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(2), RGetfh])))
+
+    // The end of both: LOOKUPP from the removed directory, bytes that never
+    // were a filehandle (NFS4ERR_BADHANDLE), and last the root's own handle,
+    // to see that the refusals left the server serving.
+    action staleFilehandleEnd =
+        runC(withSess(0, [RPutfh(1), RLookupp]))
+            .then(runC(withSess(0, [RPutfhBad, RGetattr])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RGetattr])))
 
     // SECINFO of an over-long name.  The random walk reaches it only when
     // nsBadName draws both its SECINFO arm and NLONG (one draw in 133), which

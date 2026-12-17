@@ -65,6 +65,14 @@ module nfs4Test42 {
 
     def resAt(i: int): OpRes = lastResults[i]
 
+    // The statuses the model accepts from a PUTFH or a RESTOREFH.
+    pure def fhAccept(r: OpRes): Set[int] =
+        match r {
+            | SPutfh(x) => x.stAccept
+            | SRestorefh(x) => x.stAccept
+            | _ => Set()
+        }
+
     val noOpen = { st: -999, sid: -1, seq: 0, needConfirm: false,
                    needConfirmAccept: Set(false), stAccept: Set(),
                    cinfo: { before: 0, after: 0, opaque: false }, deleg: DNone,
@@ -229,6 +237,9 @@ module nfs4Test42 {
             .expect(lastStatus == E_NOFILEHANDLE and lastResults.length() == 2)
             .then(runC([ seq0(2), RRestorefh ]))
             .expect(lastStatus == E_RESTOREFH)
+            // From 4.1 NFS4ERR_NOFILEHANDLE supersedes NFS4ERR_RESTOREFH
+            // (RFC 8881 15.1.16.4); both are accepted.
+            .expect(fhAccept(resAt(1)) == Set(E_RESTOREFH, E_NOFILEHANDLE))
             // SAVEFH/RESTOREFH round trip; sfh survives RESTOREFH.
             .then(runC([ seq0(3), RPutrootfh,
                          RCreate({ ctype: FDir, name: "d", mode: 493,
@@ -238,6 +249,8 @@ module nfs4Test42 {
             .then(runC([ seq0(4), RPutfh(1), RSavefh, RPutrootfh,
                          RRestorefh, RGetfh, RRestorefh, RGetfh ]))
             .expect(lastStatus == OK)
+            // A live saved handle comes back with OK alone accepted.
+            .expect(fhAccept(resAt(4)) == Set(OK))
             .expect(match resAt(5) { | SGetfh(x) => x.ino == 1 | _ => false })
             .expect(match resAt(7) { | SGetfh(x) => x.ino == 1 | _ => false })
             // First-error-stops: LOOKUP of a missing name halts before
@@ -1837,6 +1850,108 @@ module nfs4Test42 {
                          RLink("z") ]))
             .expect(lastStatus == E_ISDIR)
 
+    // --- stale and bad filehandles ------------------------------------
+    // The model predicts the longer compound -- PUTFH succeeds, the first
+    // use refuses -- and accepts the refusal at PUTFH.
+
+    // A directory (ino 1) and a symbolic link (ino 2), created and removed.
+    run staleFhSetup =
+        bootRcRun
+            .then(runC([ seq0(1), RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .expect(lastStatus == OK and fsLive(fs, 1))
+            .then(runC([ seq0(2), RPutrootfh,
+                         RCreate({ ctype: FLnk, name: "l", mode: 511,
+                                   target: "t" }), RGetfh ]))
+            .expect(lastStatus == OK and fsLive(fs, 2))
+            .expect(staleInos == Set())
+            .then(runC([ seq0(3), RPutrootfh, RRemove("d") ]))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("l") ]))
+            .expect(lastStatus == OK and staleInos == Set(1, 2))
+
+    // PUTFH of each succeeds with NFS4ERR_STALE in its accept set, and the
+    // operation behind it answers NFS4ERR_STALE.  A live handle's PUTFH
+    // accepts OK alone.
+    run staleFhTest =
+        staleFhSetup
+            .then(runC([ seq0(5), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 3)
+            .expect(statusOf(resAt(1)) == OK and
+                    fhAccept(resAt(1)) == Set(OK, E_STALE) and
+                    statusOf(resAt(2)) == E_STALE)
+            .then(runC([ seq0(6), RPutfh(2), RGetfh ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 3)
+            .expect(fhAccept(resAt(1)) == Set(OK, E_STALE))
+            .then(runC([ seq0(7), RPutfh(ROOT), RGetattr ]))
+            .expect(lastStatus == OK and fhAccept(resAt(1)) == Set(OK))
+
+    // Bytes that are not a filehandle: NFS4ERR_BADHANDLE at PUTFH, so the
+    // GETATTR behind it has no result.
+    run badFhTest =
+        bootRcRun
+            .then(runC([ seq0(1), RPutfhBad, RGetattr ]))
+            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 2)
+            .expect(statusOf(resAt(1)) == E_BADHANDLE and
+                    fhAccept(resAt(1)) == Set(E_BADHANDLE))
+            .then(runC([ seq0(2), RPutrootfh, RGetattr ]))
+            .expect(lastStatus == OK)
+
+    // A file removed while it is open is not stale: its filehandle works
+    // until the last close reaps it, and only then is it a stale one.
+    run staleFhOpenFileTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutrootfh, RRemove("f") ]))
+            .expect(lastStatus == OK and fsLive(fs, 1))
+            .expect(staleInos == Set())
+            .then(runC([ seq0(4), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == OK and fhAccept(resAt(1)) == Set(OK))
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(staleInos == Set(1))
+            .then(runC([ seq0(6), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 3)
+            .expect(fhAccept(resAt(1)) == Set(OK, E_STALE))
+
+    // A removed and reaped file that a layout still names is not presented:
+    // whether its filehandle is stale is the server's choice (usableLayouts).
+    run staleFhLayoutHeldBackTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("f") ]))
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(fs.removed.contains(1) and staleInos == Set())
+
+    // A handle that goes stale inside one compound: PUTFH accepted it while
+    // its object was there, so its accept set is OK alone.  RESTOREFH brings
+    // it back after the REMOVE and may refuse it itself (RFC 7530 13.2 /
+    // RFC 8881 15.2 list NFS4ERR_STALE for it); the model predicts the
+    // GETATTR behind it refusing and accepts the refusal at RESTOREFH.
+    // (Not generated -- see putfhStale.)
+    run staleFhInsideCompoundTest =
+        bootRcRun
+            .then(runC([ seq0(1), RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .then(runC([ seq0(2), RPutfh(1), RSavefh, RPutrootfh,
+                         RRemove("d"), RRestorefh, RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 7)
+            .expect(fhAccept(resAt(1)) == Set(OK) and
+                    statusOf(resAt(5)) == OK and
+                    fhAccept(resAt(5)) == Set(OK, E_STALE) and
+                    statusOf(resAt(6)) == E_STALE)
+
     // A long random walk preserves the structural invariants.
     run randomWalkTest =
         init.then(120.reps(_ => all { inv, step }))
@@ -1853,6 +1968,10 @@ module nfs4Test42 {
     // tsSel, tsPool), since no cell here has a stepStateid batch.
     run randomStateidWalkTest =
         init.then(80.reps(_ => all { inv, stepStateid }))
+
+    // So does the namespace walk with invalid filehandles mixed in.
+    run randomFilehandleWalkTest =
+        init.then(120.reps(_ => all { inv, stepFilehandle }))
 }
 
 // ---------------------------------------------------------------------
@@ -1911,6 +2030,14 @@ module nfs4Test40 {
         }
 
     def resAt(i: int): OpRes = lastResults[i]
+
+    // The statuses the model accepts from a PUTFH or a RESTOREFH.
+    pure def fhAccept(r: OpRes): Set[int] =
+        match r {
+            | SPutfh(x) => x.stAccept
+            | SRestorefh(x) => x.stAccept
+            | _ => Set()
+        }
 
     def asOpen(r) =
         match r {
@@ -2176,6 +2303,54 @@ module nfs4Test40 {
             .then(runC([ RTestStateid([ SelAnon ]) ]))
             .expect(lastStatus == E_OP_ILLEGAL and lastResults.length() == 1)
 
+    // --- stale and bad filehandles at 4.0 -------------------------------
+    // As at 4.2: a stale handle may be refused at PUTFH or at its first
+    // use, a bad one is refused at PUTFH.
+
+    // PUTFH of a removed directory and of a removed symbolic link succeed;
+    // GETATTR and GETFH behind them answer NFS4ERR_STALE.
+    run staleFhDeferredTest =
+        boot40
+            .then(runC([ RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .then(runC([ RPutrootfh,
+                         RCreate({ ctype: FLnk, name: "l", mode: 511,
+                                   target: "t" }), RGetfh ]))
+            .then(runC([ RPutrootfh, RRemove("d") ]))
+            .then(runC([ RPutrootfh, RRemove("l") ]))
+            .expect(lastStatus == OK and staleInos == Set(1, 2))
+            .then(runC([ RPutfh(1) ]))
+            .expect(lastStatus == OK and lastResults.length() == 1)
+            .expect(fhAccept(resAt(0)) == Set(OK, E_STALE))
+            .then(runC([ RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .expect(statusOf(resAt(0)) == OK and
+                    statusOf(resAt(1)) == E_STALE)
+            .then(runC([ RPutfh(2), RGetfh ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .expect(statusOf(resAt(0)) == OK and
+                    fhAccept(resAt(0)) == Set(OK, E_STALE))
+
+    // At 4.0 too PUTFH refuses bytes that are not a filehandle: RFC 7530
+    // 13.1.2.1 says a handle PUTFH accepted cannot later produce
+    // NFS4ERR_BADHANDLE.  The next compound starts clean.
+    run badFh40Test =
+        boot40
+            .then(runC([ RPutfhBad, RGetattr ]))
+            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 1)
+            .expect(fhAccept(resAt(0)) == Set(E_BADHANDLE))
+            .then(runC([ RPutrootfh, RGetattr ]))
+            .expect(lastStatus == OK)
+
+    // RESTOREFH with no saved handle: NFS4ERR_RESTOREFH alone at 4.0
+    // (RFC 7530 16.29.4); 4.1 is in compoundThreadingTest.
+    run restorefhNoSaved40Test =
+        boot40
+            .then(runC([ RPutrootfh, RRestorefh ]))
+            .expect(lastStatus == E_RESTOREFH and lastResults.length() == 2)
+            .expect(fhAccept(resAt(1)) == Set(E_RESTOREFH))
+
     run randomWalk40Test =
         init.then(120.reps(_ => all { inv, step }))
 
@@ -2183,4 +2358,9 @@ module nfs4Test40 {
     // (tombstones, expired stateids, the orphan reap) runs under inv.
     run randomLeaseWalk40Test =
         init.then(120.reps(_ => all { inv, stepLease }))
+
+    // The namespace walk with invalid filehandles mixed in, at 4.0, where a
+    // bad handle reaches the operation behind its PUTFH too.
+    run randomFilehandleWalk40Test =
+        init.then(120.reps(_ => all { inv, stepFilehandle }))
 }
