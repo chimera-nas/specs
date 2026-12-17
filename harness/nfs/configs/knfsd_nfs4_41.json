@@ -2,9 +2,12 @@
   "family": "nfs4",
   "description": "The same Linux kernel server at NFSv4.1: sessions and the slot replay discipline, with none of the 4.2 data operations. Mirrors chimera's nfs4_memfs41 cell for features and policies.",
   "traceStem": "knfsd41",
+  // staleDirLinkFilehandleRegression, not staleFilehandleRegression: this
+  // server can still serve a removed regular file's handle just after its
+  // last CLOSE (see the scenario in quint/nfs/nfs4.qnt).
   "scenarios": [{"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
                 {"run": "testStateidRegression", "flavor": "step"},
-                {"run": "staleFilehandleRegression", "flavor": "step"}],
+                {"run": "staleDirLinkFilehandleRegression", "flavor": "step"}],
 
   "features": {
     "pnfs": "unsupported",

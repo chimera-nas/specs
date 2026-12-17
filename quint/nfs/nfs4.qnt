@@ -2968,19 +2968,10 @@ module nfs4 {
     // while a client still holds its handle is the common case, and servers
     // treat it apart from a directory.  A cell without a stepFilehandle
     // batch draws no invalid filehandle from any walk, so the shapes are
-    // exported deterministically.
+    // exported deterministically.  staleDirLinkFilehandleRegression below
+    // is the same without the regular file.
     run staleFilehandleRegression =
-        coverageBootRun
-            .then(runC(withSess(0, [RPutfh(ROOT),
-                RCreate({ctype: FDir, name: "sd", mode: 493, target: ""}),
-                RGetfh])))
-            .then(runC(withSess(0, [RPutfh(ROOT),
-                RCreate({ctype: FLnk, name: "sl", mode: 511, target: "t"}),
-                RGetfh])))
-            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sd")])))
-            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sl")])))
-            .then(runC(withSess(0, [RPutfh(1), RGetattr])))
-            .then(runC(withSess(0, [RPutfh(2), RGetfh])))
+        staleDirAndLink
             .then(runC(withSess(0, [RPutfh(ROOT),
                 ROpen({client: 0, owner: 1, oseq: 1, claim: OCNull("sf"),
                        how: HGuarded({mode: 420}), access: 3, deny: 0}),
@@ -3000,7 +2991,43 @@ module nfs4 {
             .expect(staleInos == Set(1, 2, 3))
             .then(runC(withSess(0, [RPutfh(3), RGetattr])))
             .then(runC(withSess(0, [RPutfh(3), RReaddir])))
-            .then(runC(withSess(0, [RPutfh(1), RLookupp])))
+            .then(staleFilehandleEnd)
+
+    // staleFilehandleRegression without the regular file, for a server that
+    // still serves a regular file's handle for a moment after its last CLOSE
+    // and its REMOVE.  knfsd is one: its threads are kernel threads, so the
+    // final fput of the file it held for the OPEN is put off to a workqueue
+    // (fs/file_table.c), and REMOVE does not wait for it on a local file
+    // system.  Until it runs, the inode is still cached and the handle still
+    // decodes, so whether the GETATTR after the REMOVE gets NFS4ERR_STALE
+    // depends on timing.  A directory and a symbolic link are never opened,
+    // so their handles are stale as soon as their names go.
+    run staleDirLinkFilehandleRegression =
+        staleDirAndLink
+            .expect(staleInos == Set(1, 2))
+            .then(staleFilehandleEnd)
+
+    // The start of both stale-filehandle scenarios: a directory and a
+    // symbolic link are created and removed, and each handle is presented
+    // again (NFS4ERR_STALE).
+    action staleDirAndLink =
+        coverageBootRun
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FDir, name: "sd", mode: 493, target: ""}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FLnk, name: "sl", mode: 511, target: "t"}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sd")])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sl")])))
+            .then(runC(withSess(0, [RPutfh(1), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(2), RGetfh])))
+
+    // The end of both: LOOKUPP from the removed directory, bytes that never
+    // were a filehandle (NFS4ERR_BADHANDLE), and last the root's own handle,
+    // to see that the refusals left the server serving.
+    action staleFilehandleEnd =
+        runC(withSess(0, [RPutfh(1), RLookupp]))
             .then(runC(withSess(0, [RPutfhBad, RGetattr])))
             .then(runC(withSess(0, [RPutfh(ROOT), RGetattr])))
 
