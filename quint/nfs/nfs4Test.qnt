@@ -237,6 +237,9 @@ module nfs4Test42 {
             .expect(lastStatus == E_NOFILEHANDLE and lastResults.length() == 2)
             .then(runC([ seq0(2), RRestorefh ]))
             .expect(lastStatus == E_RESTOREFH)
+            // From 4.1 NFS4ERR_NOFILEHANDLE supersedes NFS4ERR_RESTOREFH
+            // (RFC 8881 15.1.16.4); both are accepted.
+            .expect(fhAccept(resAt(1)) == Set(E_RESTOREFH, E_NOFILEHANDLE))
             // SAVEFH/RESTOREFH round trip; sfh survives RESTOREFH.
             .then(runC([ seq0(3), RPutrootfh,
                          RCreate({ ctype: FDir, name: "d", mode: 493,
@@ -246,6 +249,8 @@ module nfs4Test42 {
             .then(runC([ seq0(4), RPutfh(1), RSavefh, RPutrootfh,
                          RRestorefh, RGetfh, RRestorefh, RGetfh ]))
             .expect(lastStatus == OK)
+            // A live saved handle comes back with OK alone accepted.
+            .expect(fhAccept(resAt(4)) == Set(OK))
             .expect(match resAt(5) { | SGetfh(x) => x.ino == 1 | _ => false })
             .expect(match resAt(7) { | SGetfh(x) => x.ino == 1 | _ => false })
             // First-error-stops: LOOKUP of a missing name halts before
@@ -1881,8 +1886,8 @@ module nfs4Test42 {
             .then(runC([ seq0(7), RPutfh(ROOT), RGetattr ]))
             .expect(lastStatus == OK and fhAccept(resAt(1)) == Set(OK))
 
-    // Bytes that are not a filehandle: NFS4ERR_BADHANDLE, at PUTFH and
-    // nowhere else from 4.1 on, so the GETATTR behind it has no result.
+    // Bytes that are not a filehandle: NFS4ERR_BADHANDLE at PUTFH, so the
+    // GETATTR behind it has no result.
     run badFhTest =
         bootRcRun
             .then(runC([ seq0(1), RPutfhBad, RGetattr ]))
@@ -2299,7 +2304,8 @@ module nfs4Test40 {
             .expect(lastStatus == E_OP_ILLEGAL and lastResults.length() == 1)
 
     // --- stale and bad filehandles at 4.0 -------------------------------
-    // As at 4.2 for a stale handle; a bad one is deferred too at 4.0.
+    // As at 4.2: a stale handle may be refused at PUTFH or at its first
+    // use, a bad one is refused at PUTFH.
 
     // PUTFH of a removed directory and of a removed symbolic link succeed;
     // GETATTR and GETFH behind them answer NFS4ERR_STALE.
@@ -2326,19 +2332,24 @@ module nfs4Test40 {
             .expect(statusOf(resAt(0)) == OK and
                     fhAccept(resAt(0)) == Set(OK, E_STALE))
 
-    // At 4.0 NFS4ERR_BADHANDLE is in the error list of nearly every
-    // operation that uses the current filehandle (RFC 7530 13.2), so PUTFH
-    // may accept the bytes: the model predicts the GETATTR refusing them and
-    // accepts the refusal at PUTFH.  The next compound starts clean.
+    // At 4.0 too PUTFH refuses bytes that are not a filehandle: RFC 7530
+    // 13.1.2.1 says a handle PUTFH accepted cannot later produce
+    // NFS4ERR_BADHANDLE.  The next compound starts clean.
     run badFh40Test =
         boot40
             .then(runC([ RPutfhBad, RGetattr ]))
-            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 2)
-            .expect(statusOf(resAt(0)) == OK and
-                    fhAccept(resAt(0)) == Set(OK, E_BADHANDLE) and
-                    statusOf(resAt(1)) == E_BADHANDLE)
+            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 1)
+            .expect(fhAccept(resAt(0)) == Set(E_BADHANDLE))
             .then(runC([ RPutrootfh, RGetattr ]))
             .expect(lastStatus == OK)
+
+    // RESTOREFH with no saved handle: NFS4ERR_RESTOREFH alone at 4.0
+    // (RFC 7530 16.29.4); 4.1 is in compoundThreadingTest.
+    run restorefhNoSaved40Test =
+        boot40
+            .then(runC([ RPutrootfh, RRestorefh ]))
+            .expect(lastStatus == E_RESTOREFH and lastResults.length() == 2)
+            .expect(fhAccept(resAt(1)) == Set(E_RESTOREFH))
 
     run randomWalk40Test =
         init.then(120.reps(_ => all { inv, step }))

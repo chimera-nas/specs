@@ -1201,12 +1201,9 @@ module nfs4 {
     }
 
     // PUTFH of bytes that are not a filehandle (NFS4ERR_BADHANDLE, RFC 7530
-    // 13.1.2.1 / RFC 8881 15.1.2.1).  From 4.1 the compound ends at the
-    // PUTFH -- the error is PUTFH's alone there -- and the GETATTR behind it
-    // is never evaluated.  At 4.0 a server may accept the bytes and refuse
-    // them at their first use, so the model predicts that the GETATTR
-    // answers NFS4ERR_BADHANDLE and accepts the refusal at PUTFH
-    // (opPutfhBad).
+    // 13.1.2.1 / RFC 8881 15.1.2.1).  The compound ends at the PUTFH at
+    // every minor version and the GETATTR behind it is never evaluated
+    // (opPutfhBad says why 4.0 is no exception).
     action putfhBad = all {
         genReady,
         runC(withSess(anyReady, [ RPutfhBad, RGetattr ])),
@@ -2618,18 +2615,24 @@ module nfs4 {
         nsBindConnToSession,
     }
 
-    // The namespace workload with invalid filehandles mixed in, three draws
-    // in eight: stepNamespaceBody creates and removes objects, which is what
-    // makes a filehandle stale, and putfhStale and putfhBad present what it
-    // leaves behind.  putfhStale is listed twice because it is the one with
-    // variety -- which object went, and which operation follows -- and it
-    // cannot be drawn at all until something has been removed; a bad handle
-    // is the same compound every time.  A flavour of its own, for the reason
-    // stepStateidBody gives.
+    // The namespace workload with invalid filehandles mixed in:
+    // stepNamespaceBody creates and removes objects, which is what makes a
+    // filehandle stale, and putfhStale and putfhBad present what it leaves
+    // behind.  putfhStale is listed twice because it is the one with variety
+    // -- which object went, and which operation follows -- though it cannot
+    // be drawn at all until something has been removed and reaped, so a walk
+    // still presents more bad handles than stale ones; a bad handle is the
+    // same compound every time.  openConfirm is here because a file is
+    // reaped only once its last open is closed, closeOpen needs a confirmed
+    // open, and stepNamespaceBody draws closeOpen but never openConfirm:
+    // without it no file opened in a 4.0 walk is ever closed.  Opens are
+    // still rare in a 4.0 walk, so staleFilehandleRegression is what
+    // presents a removed regular file there.  A flavour of its own, for the
+    // reason stepStateidBody gives.
     action stepFilehandleBody = any {
         stepNamespaceBody, stepNamespaceBody, stepNamespaceBody,
         stepNamespaceBody, stepNamespaceBody,
-        putfhStale, putfhStale, putfhBad,
+        putfhStale, putfhStale, putfhBad, openConfirm,
     }
 
     // Delegation lifecycle: grants, cross-client conflicts (recall +
@@ -2954,15 +2957,18 @@ module nfs4 {
                 SelRef({sid: 0, kind: KOpen, argSeq: 0}),
                 SelRef({sid: 0, kind: KOpen, argSeq: 2})])])))
 
-    // Filehandles a server must refuse, in one fixed trace: a directory and
-    // a symbolic link are created and removed, each handle is presented again
-    // (NFS4ERR_STALE), then bytes that never were a filehandle
-    // (NFS4ERR_BADHANDLE), and last the root's own handle, to see that the
-    // refusals left the server serving.  No regular file: removing one that
-    // is open or delegated is its own subject, and a directory and a
-    // symbolic link are stale the moment their one name goes.  A cell
-    // without a stepFilehandle batch draws no invalid filehandle from any
-    // walk, so the shapes are exported deterministically.
+    // Filehandles a server must refuse, in one fixed trace: a directory, a
+    // symbolic link and a regular file are created and removed, and each
+    // handle is presented again (NFS4ERR_STALE), the file's to GETATTR and
+    // READDIR and the directory's to LOOKUPP as well; then bytes that never
+    // were a filehandle (NFS4ERR_BADHANDLE), and last the root's own handle,
+    // to see that the refusals left the server serving.  The file is opened,
+    // confirmed at 4.0, its delegation returned where the cell serves one,
+    // and closed before its name goes, so no state pins it: a file deleted
+    // while a client still holds its handle is the common case, and servers
+    // treat it apart from a directory.  A cell without a stepFilehandle
+    // batch draws no invalid filehandle from any walk, so the shapes are
+    // exported deterministically.
     run staleFilehandleRegression =
         coverageBootRun
             .then(runC(withSess(0, [RPutfh(ROOT),
@@ -2975,6 +2981,26 @@ module nfs4 {
             .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sl")])))
             .then(runC(withSess(0, [RPutfh(1), RGetattr])))
             .then(runC(withSess(0, [RPutfh(2), RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: 1, claim: OCNull("sf"),
+                       how: HGuarded({mode: 420}), access: 3, deny: 0}),
+                RGetfh])))
+            .then({
+                val ds = sdb.delegs.keys().filter(s => sdb.delegs.get(s).file == 3)
+                val ret = if (ds.size() == 0) []
+                          else [RDelegreturn({sid: ds.fold(-1, (_, s) => s),
+                                              kind: KDeleg, argSeq: 0})]
+                if (MINOR == 0)
+                    runC([RPutfh(3), ROpenConfirm({sid: 0, oseq: 2})].concat(ret))
+                else runC(withSess(0, [RPutfh(3), RGetattr].concat(ret)))
+            })
+            .then(runC(withSess(0, [RPutfh(3),
+                RClose({sid: 0, argSeq: 0, oseq: 3})])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sf")])))
+            .expect(staleInos == Set(1, 2, 3))
+            .then(runC(withSess(0, [RPutfh(3), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(3), RReaddir])))
+            .then(runC(withSess(0, [RPutfh(1), RLookupp])))
             .then(runC(withSess(0, [RPutfhBad, RGetattr])))
             .then(runC(withSess(0, [RPutfh(ROOT), RGetattr])))
 

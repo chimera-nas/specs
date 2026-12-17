@@ -47,7 +47,6 @@ v4:SDestroySession:NOT_ONLY_OP
 v4:SDestroySession:OK
 v4:SExchangeId:OK
 v4:SFreeStateid:LOCKS_HELD
-v4:SGetattr:BADHANDLE
 v4:SGetattr:OK
 v4:SGetattr:STALE
 v4:SGetattrWide:OK

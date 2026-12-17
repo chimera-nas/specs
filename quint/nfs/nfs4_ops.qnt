@@ -275,12 +275,6 @@ module nfs4ops {
     // table (V4_MAX_INOS) and far above anything a trace allocates.
     pure val PSEUDO_INO: Ino = 4095
 
-    // The current filehandle after a 4.0 PUTFH accepted bytes that are not a
-    // filehandle (see opPutfhBad).  Not an inode: fhGate refuses it with
-    // NFS4ERR_BADHANDLE before anything looks it up, and fsLive is false for
-    // it, so an operation that skips fhGate still finds no object there.
-    pure val BAD_FH_INO: Ino = -2
-
     // ------------------------------------------------------------------
     // Request / reply shapes
     // ------------------------------------------------------------------
@@ -684,18 +678,17 @@ module nfs4ops {
         }
 
     // Shared filehandle gate: NOFILEHANDLE when unset (RFC 7530 13.1.2.5),
-    // STALE when the object has been removed (RFC 7530 13.1.2.7), BADHANDLE
-    // when a 4.0 PUTFH accepted bytes that are not a filehandle (RFC 7530
-    // 13.1.2.1).  This is the check at the op that uses the handle.  The
-    // model always predicts that a PUTFH of a stale or bad handle succeeds
-    // and leaves the refusal to here, the longer of the two conformant
-    // compounds; PUTFH's stAccept lists the refusal at PUTFH, the shorter
-    // one (R-CORE-102).  A handle whose object is removed later in the same
-    // compound gets here on every server.
+    // STALE when the object has been removed (RFC 7530 13.1.2.7).  This is
+    // the check at the op that uses the handle.  The model predicts that a
+    // PUTFH of a stale handle succeeds and leaves the refusal to here;
+    // PUTFH's stAccept lists the refusal at PUTFH (R-CORE-102).  The model
+    // also refuses here a handle whose object is removed later in the same
+    // compound, though a server that holds the object referenced may still
+    // serve it (see putfhStale).  A bad handle never gets here: PUTFH
+    // refuses it (opPutfhBad).
     // Returns OK when the cfh is usable.
     pure def fhGate(a: Acc): int =
         if (a.cfh == -1) E_NOFILEHANDLE
-        else if (a.cfh == BAD_FH_INO) E_BADHANDLE
         // The pseudo-filesystem node above a named export exists and is a
         // usable directory; the model knows only that much about it.
         else if (a.cfh == PSEUDO_INO) OK
@@ -1167,19 +1160,16 @@ module nfs4ops {
 
     // PUTFH of something that is not a filehandle: NFS4ERR_BADHANDLE, "the
     // current filehandle failed internal consistency checks" (RFC 7530
-    // 13.1.2.1 / RFC 8881 15.1.2.1).  From 4.1 it is PUTFH's error alone
-    // (RFC 8881 15.2 lists it for PUTFH and the callbacks only), so the
-    // compound ends here and the current filehandle is left as it was.  At
-    // 4.0, RFC 7530 13.2 lists it for nearly every operation that uses the
-    // current filehandle, so a server may accept the bytes and refuse them
-    // at the first use, as for a stale handle: the model predicts that
-    // longer compound and accepts the refusal at PUTFH.
+    // 13.1.2.1 / RFC 8881 15.1.2.1), at every minor version.  The compound
+    // ends here and the current filehandle is left as it was.  From 4.1 it
+    // is PUTFH's error alone among the operations (RFC 8881 15.2).  RFC 7530
+    // 13.2 lists it for nearly every 4.0 operation that uses the current
+    // filehandle, but 13.1.2.1 goes on: "Once accepted as valid (by PUTFH),
+    // no subsequent status change can cause the filehandle to generate this
+    // error."  So a 4.0 PUTFH that answers NFS4_OK has accepted the handle,
+    // and the refusal belongs at PUTFH there too.
     pure def opPutfhBad(a: Acc): Acc =
-        if (a.minor == 0)
-            emit(a.with("cfh", BAD_FH_INO),
-                 SPutfh({ st: OK, stAccept: Set(OK, E_BADHANDLE) }))
-        else
-            emit(a, SPutfh({ st: E_BADHANDLE, stAccept: Set(E_BADHANDLE) }))
+        emit(a, SPutfh({ st: E_BADHANDLE, stAccept: Set(E_BADHANDLE) }))
 
     pure def opGetfh(a: Acc): Acc = {
         val g = fhGate(a)
@@ -1195,10 +1185,17 @@ module nfs4ops {
 
     // RESTOREFH: sfh copied to cfh, sfh survives (RFC 7530 16.29.4).  A
     // saved handle whose object was removed since the SAVEFH may be refused
-    // here or at its first use, as at PUTFH (opPutfh).
+    // here or at its first use, as at PUTFH (opPutfh).  With no saved handle
+    // 4.0 answers NFS4ERR_RESTOREFH (RFC 7530 16.29.4).  From 4.1 that error
+    // "has been superseded by NFS4ERR_NOFILEHANDLE" (RFC 8881 15.1.16.4), the
+    // error 18.27.3 names and the only one 15.2 lists for RESTOREFH; the
+    // older code is still accepted there, as servers that share their 4.0
+    // path may keep it.
     pure def opRestorefh(a: Acc): Acc =
         if (a.sfh == -1)
-            emit(a, SRestorefh({ st: E_RESTOREFH, stAccept: Set(E_RESTOREFH) }))
+            emit(a, SRestorefh({ st: E_RESTOREFH,
+                                 stAccept: if (a.minor == 0) Set(E_RESTOREFH)
+                                           else Set(E_RESTOREFH, E_NOFILEHANDLE) }))
         else
             emit(a.with("cfh", a.sfh),
                  SRestorefh({ st: OK,

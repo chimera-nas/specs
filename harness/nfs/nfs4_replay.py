@@ -1307,13 +1307,18 @@ class Replayer:
                 ctx["saved"] = ctx["cur"]
             elif eop == "RRestorefh":
                 ctx["cur"] = ctx["saved"]
+            accepted = self.tol_status
             self.check_result(exp_results[i], rep["results"][i], ctx,
                               mism, ops[i] if i < len(ops) else None)
+            ast = rep["results"][i]["status"]
+            if self.tol_status > accepted and ast != NFS4_OK:
+                self.check_accepted_error_ends(i, ast, rep, mism)
 
         # The compound's status IS its last result's, and a compound ends at
         # the first op that fails -- so when an op answered with a status the
         # model itself listed as conformant, both the compound status and the
         # result count follow from that one acceptance and say nothing new.
+        # An accepted error has been held to exactly that just above.
         if not self.tol_status:
             if len(rep["results"]) != len(exp_results):
                 self.fnd(mism, "compound", "results", len(exp_results),
@@ -1336,6 +1341,24 @@ class Replayer:
 
         self.reconcile(idx, lab, ops, mism)
         return rep
+
+    def check_accepted_error_ends(self, i, ast, rep, mism):
+        """An error the model accepted at result i stops the comparison of
+        the compound's length and status, so hold the reply to what makes
+        that safe: the error must be the last result, and the compound's
+        status must be that error (RFC 7530 15.2.4 / RFC 8881 16.2.3: "if
+        an operation incurred an error then the status value will be the
+        same error value").  Without this, an early refusal followed by
+        more results, or with NFS4_OK as the compound status, would pass."""
+        nres = len(rep["results"])
+        if i != nres - 1:
+            self.fnd(mism, "compound", "results", i + 1, nres,
+                     f"result {i} answered accepted error {ast} and the "
+                     f"compound went on: statuses "
+                     f"{[r['status'] for r in rep['results']]}")
+        if rep["status"] != ast:
+            self.fnd(mism, "compound", "status", ast, rep["status"],
+                     f"result {i} answered accepted error {ast}")
 
     def reconcile(self, idx, lab, ops, findings):
         """Run every finding through the deviation registry.  A status

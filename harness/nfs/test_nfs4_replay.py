@@ -548,11 +548,6 @@ class StaleAndBadFilehandle(unittest.TestCase):
             self.check(NFS4_OK, [NFS4_OK, NFS4ERR_STALE], NFS4ERR_STALE,
                        r=r), [])
         self.assertEqual(r.tol_status, 1)
-        r = make_replayer()
-        self.assertEqual(
-            self.check(NFS4_OK, [NFS4_OK, NFS4ERR_BADHANDLE],
-                       NFS4ERR_BADHANDLE, "RPutfhBad", r=r), [])
-        self.assertEqual(r.tol_status, 1)
 
     def test_a_server_that_defers_the_refusal_matches_the_model(self):
         r = make_replayer()
@@ -584,6 +579,63 @@ class StaleAndBadFilehandle(unittest.TestCase):
         self.assertEqual(
             len(self.check(NFS4_OK, [NFS4_OK, NFS4ERR_BADHANDLE],
                            NFS4ERR_STALE, "RPutfhBad")), 1)
+
+
+class StubClient:
+    """Answers every COMPOUND with one canned reply."""
+
+    def __init__(self, status, results):
+        self.reply = {"status": status, "raw": b"",
+                      "results": [{"status": st} for st in results]}
+        self.recalls = []
+
+    def compound(self, minor, encoded, tag=None):
+        return self.reply
+
+    def drain_backchannel(self, timeout):
+        pass
+
+
+class AcceptedRefusalThroughCompound(unittest.TestCase):
+    """The early refusal at PUTFH, run through run_compound: an accepted
+    error stops the comparison of the compound's length and status, so it
+    must itself be the last result and the compound's status (RFC 8881
+    16.2.3).  The model's compound is PUTFH of a stale handle (OK, with
+    NFS4ERR_STALE accepted) and a GETATTR that answers NFS4ERR_STALE."""
+
+    LAB = {"tag": 1,
+           "ops": [{"tag": "RPutfh", "value": 7}, {"tag": "RGetattr"}],
+           "results": [
+               {"tag": "SPutfh",
+                "value": {"st": NFS4_OK,
+                          "stAccept": [NFS4_OK, NFS4ERR_STALE]}},
+               {"tag": "SGetattr", "value": {"st": NFS4ERR_STALE}}],
+           "status": NFS4ERR_STALE}
+
+    def run_reply(self, status, results):
+        r = make_replayer(fh={7: StaleAndBadFilehandle.FH},
+                          c=StubClient(status, results), compounds=0,
+                          replay_cache={}, registry=None, keep_going=True,
+                          unmatched=[], cur_open_client=None)
+        r.run_compound(3, self.LAB)
+        return [f for _, _, fs in r.unmatched for f in fs]
+
+    def test_a_server_that_refuses_at_first_use_passes(self):
+        self.assertEqual(
+            self.run_reply(NFS4ERR_STALE, [NFS4_OK, NFS4ERR_STALE]), [])
+
+    def test_a_server_that_refuses_at_putfh_passes(self):
+        self.assertEqual(self.run_reply(NFS4ERR_STALE, [NFS4ERR_STALE]), [])
+
+    def test_an_accepted_refusal_under_an_ok_compound_status_fails(self):
+        mism = self.run_reply(NFS4_OK, [NFS4ERR_STALE])
+        self.assertEqual([(f.op, f.kind, f.expected, f.actual) for f in mism],
+                         [("compound", "status", NFS4ERR_STALE, NFS4_OK)])
+
+    def test_results_after_an_accepted_refusal_fail(self):
+        mism = self.run_reply(NFS4ERR_STALE, [NFS4ERR_STALE, NFS4ERR_STALE])
+        self.assertEqual([(f.op, f.kind, f.expected, f.actual) for f in mism],
+                         [("compound", "results", 1, 2)])
 
 
 class KN11Scope(unittest.TestCase):
