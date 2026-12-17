@@ -112,7 +112,22 @@ E_LAYOUTUNAVAILABLE = dv.NFS4ERR_LAYOUTUNAVAILABLE
 E_RESOURCE = dv.NFS4ERR_RESOURCE
 E_SERVERFAULT = dv.NFS4ERR_SERVERFAULT
 
-EXCHGID4_FLAG_CONFIRMED_R = 0x40000000
+# RFC 8881 18.35 (and the Linux nfsd and NFS-Ganesha headers): CONFIRMED_R is
+# the top bit.  0x40000000 is EXCHGID4_FLAG_UPD_CONFIRMED_REC_A, a flag the
+# CLIENT sets and a server never returns; reading that bit made every repeat
+# EXCHANGE_ID of a confirmed client look as if the server had left
+# CONFIRMED_R clear.
+EXCHGID4_FLAG_CONFIRMED_R = 0x80000000
+
+# Operations whose reply is as large as the caller lets it be -- a block of
+# file data, a symlink target, a directory page, an attribute value -- or is
+# SIZED as if it were: Linux nfsd checks a state-changing operation against
+# the reply cache before running it, using a worst case, and EXCHANGE_ID's is
+# two 1 KiB opaques (nfsd4_exchange_id_rsize) for a reply of about a hundred
+# bytes.  A session whose reply cache is smaller than the harness asked for
+# cannot hold them (RFC 8881 2.10.6.4), see Replayer.too_big_to_cache.
+BIG_REPLY_TAGS = frozenset({"RRead", "RReadPlus", "RReadlink", "RReaddir",
+                            "RGetxattr", "RListxattrs", "RExchangeId"})
 
 FTYPE_WIRE = {"FReg": c4.NF4REG, "FDir": c4.NF4DIR, "FLnk": c4.NF4LNK,
               "FFifo": c4.NF4FIFO, "FSock": c4.NF4SOCK,
@@ -287,7 +302,12 @@ def accepts(v, field, actual, scale=1):
 
 class Replayer:
     RETRY_DELAY_MAX = 40          # x 0.1s
-    RETRY_GRACE_MAX = 60          # x 0.5s
+    # x 0.5s.  knfsd 6.8 in CI: the first trace of each 4.1/4.2 batch waited
+    # past 30 s for its grace window to end although nfsv4gracetime is 10 s
+    # (4.0 ends at ~10 s).  The window is the server's, not the model's, so
+    # wait long enough to see it end; the "retried through GRACE" line reports
+    # the real duration.
+    RETRY_GRACE_MAX = 180
 
     def __init__(self, client, root_fh, minor, caps, registry, epoch,
                  wide_attrs, keep_going=False, verbose=False):
@@ -314,7 +334,8 @@ class Replayer:
         self.cur_step = 0             # step being encoded or compared
         self.cur_lab = None           # that step's LCompound
         self.chg = {}                 # ino -> {abstract change -> wire}
-        self.replay_cache = {}        # (model sess, slot) -> raw reply
+        self.replay_cache = {}        # (model sess, slot) -> (reply, uncached)
+        self.sess_cache = {}          # model SessId -> granted maxresp_cached
         self.deviceid = None
         self.write_verf = None
         self.deviations_hit = {}      # id -> count
@@ -625,7 +646,8 @@ class Replayer:
                 v["backChan"])
         if tag == "RSequence":
             return c4.enc_sequence(self.sess.get(v["sess"], b"\0" * 16),
-                                   v["slot"], v["seq"], v["cacheThis"])
+                                   v["slot"], v["seq"],
+                                   v["cacheThis"] and not self.uncached)
         if tag == "RDestroySession":
             return c4.enc_destroy_session(self.sess.get(v, b"\0" * 16))
         if tag == "RDestroyClientid":
@@ -928,6 +950,8 @@ class Replayer:
                             f"server advertises {wire_pnfs}")
         elif tag == "SCreateSession":
             self.sess[v["sess"]] = wire["sessionid"]
+            self.sess_cache[v["sess"]] = \
+                wire.get("fore", {}).get("maxresp_cached")
             # Let a CB_NULL backchannel probe through before the next op:
             # a server that verifies the backchannel before granting
             # delegations does it right here.
@@ -1204,6 +1228,29 @@ class Replayer:
 
     # -- compound driver ------------------------------------------------------
 
+    # Whether the compound being encoded goes out with sa_cachethis FALSE
+    # where the trace says TRUE; set per compound by run_compound.
+    uncached = False
+
+    def too_big_to_cache(self, ops):
+        """RFC 8881 2.10.6.4: when sa_cachethis is TRUE and the reply exceeds
+        the session's ca_maxresponsesize_cached the server MUST answer
+        NFS4ERR_REP_TOO_BIG_TO_CACHE, and a server may size an operation's
+        reply before running it.  Linux nfsd grants 2 KiB (NFSD_SLOT_CACHE_SIZE)
+        however much is asked, so on it a READLINK (which reserves a page) is
+        REP_TOO_BIG_TO_CACHE and a READ of a block comes back short, both with
+        sa_cachethis TRUE.  A client that wants those replies sends FALSE --
+        2.10.6.1.3 recommends it for idempotent compounds, and it is what the
+        Linux client does -- so the replayer does the same whenever the session
+        was granted less cache than was asked for and the compound holds one of
+        the operations that can fill it.  The model's TRUE is about the slot's
+        replay behaviour, which run_compound still checks: see there."""
+        if not ops or ops[0]["tag"] != "RSequence":
+            return False
+        granted = self.sess_cache.get(ops[0]["value"]["sess"])
+        return (granted is not None and granted < c4.SESSION_MAXRESP_CACHED
+                and any(o["tag"] in BIG_REPLY_TAGS for o in ops))
+
     def run_compound(self, idx, lab):
         ops = lab["ops"]
         exp_results = lab["results"]
@@ -1216,6 +1263,7 @@ class Replayer:
                 self.cur_open_client = \
                     self.clientid.get(op["value"]["client"])
 
+        self.uncached = self.too_big_to_cache(ops)
         encoded = [self.encode_op(op) for op in ops]
         if lab.get("tagName"):
             tag_bytes = expand_name(lab["tagName"])
@@ -1280,7 +1328,8 @@ class Replayer:
         self.c.drain_backchannel(0)
 
         # 4.1 SEQUENCE replay contract: bit-for-bit against our own record
-        # of the original reply.
+        # of the original reply, bar SEQUENCE's sr_status_flags (see
+        # c4._mask_seq_status_flags).
         seq_req = ops[0]["value"] if ops and ops[0]["tag"] == "RSequence" \
             else None
         seq_exp = exp_results[0]["value"] \
@@ -1288,14 +1337,33 @@ class Replayer:
         if seq_req and seq_exp and seq_exp["replay"] \
                 and seq_exp["st"] == NFS4_OK:
             key = (seq_req["sess"], seq_req["slot"])
-            cached = self.replay_cache.get(key)
-            if cached is None:
+            entry = self.replay_cache.get(key)
+            if entry is None:
                 self.fnd(mism, "SSequence", "replay", "<cached reply>",
                          "<none>", "replay step but no cached original")
-            elif rep["raw"] != cached:
-                self.fnd(mism, "SSequence", "replay", "<original reply>",
-                         "<different reply>",
-                         "reply cache violation on a slot replay")
+            else:
+                cached, was_uncached = entry
+                got = rep["stable"]
+                # A request sent with sa_cachethis FALSE may be answered by
+                # SEQUENCE's result and NFS4ERR_RETRY_UNCACHED_REP on the
+                # next operation instead of the original reply (RFC 8881
+                # 2.10.6.1.3): the server need not have kept it.
+                retry_uncached = (
+                    was_uncached and len(rep["results"]) == 2
+                    and rep["results"][0]["status"] == NFS4_OK
+                    and rep["results"][1]["status"] ==
+                    dv.NFS4ERR_RETRY_UNCACHED_REP)
+                if got != cached and not retry_uncached:
+                    at = next((i for i in range(min(len(got), len(cached)))
+                               if got[i] != cached[i]),
+                              min(len(got), len(cached)))
+                    self.fnd(mism, "SSequence", "replay", "<original reply>",
+                             "<different reply>",
+                             "reply cache violation on a slot replay: "
+                             f"{len(cached)} bytes then, {len(got)} now, "
+                             f"first difference at byte {at}: "
+                             f"{cached[at:at + 12].hex()} then "
+                             f"{got[at:at + 12].hex()}")
             self.reconcile(idx, lab, ops, mism)
             return rep
 
@@ -1339,7 +1407,7 @@ class Replayer:
         if seq_req is not None and rep["results"] \
                 and rep["results"][0]["status"] == NFS4_OK:
             self.replay_cache[(seq_req["sess"], seq_req["slot"])] = \
-                rep["raw"]
+                (rep["stable"], self.uncached)
 
         # Recall observations promised by this compound.
         for r in exp_results:

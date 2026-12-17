@@ -1949,19 +1949,16 @@ module nfs4ops {
                                   confirmedR: false, pnfsMds: false }))
         else {
             val r = applyExchangeId(a.sdb, ar.ownerSym, ar.verfSym)
-            emit((if (r.confirmedR and
-                      hasDev(a.caps, "G4-exchange-id-no-confirmed-r"))
-                      hitDev(a, "G4-exchange-id-no-confirmed-r") else a)
-                     .with("sdb", r.sdb2),
+            emit(a.with("sdb", r.sdb2),
                  SExchangeId({ st: OK, client: r.clientid, csSeq: r.csSeq,
-                               // G4-exchange-id-no-confirmed-r: RFC 8881
-                               // 18.35.4 sets EXGID4_FLAG_CONFIRMED_R for a
-                               // repeat EXCHANGE_ID of a confirmed
-                               // owner+verifier; NFS-Ganesha returns the same
-                               // client id with the flag clear.
-                               confirmedR: r.confirmedR and
-                                   not(hasDev(a.caps,
-                                       "G4-exchange-id-no-confirmed-r")),
+                               // RFC 8881 18.35.4: a repeat EXCHANGE_ID of a
+                               // confirmed owner+verifier answers with
+                               // EXCHGID4_FLAG_CONFIRMED_R set.  Linux nfsd
+                               // and NFS-Ganesha both do; ganesha once looked
+                               // as if it did not, which was the replayer
+                               // reading 0x40000000 (the client's UPD flag)
+                               // instead of 0x80000000.
+                               confirmedR: r.confirmedR,
                                // EXCHGID4_FLAG_USE_PNFS_MDS vs USE_NON_PNFS
                                // per the capability profile.
                                pnfsMds: a.caps.pnfs }))

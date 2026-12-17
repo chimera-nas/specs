@@ -46,7 +46,6 @@
 
         "G4-setattr-share-denied": "RFC 8881 9.1.4.3 (special stateid vs a conflicting OPEN) / 18.30 (SETATTR): the conflict is NFS4ERR_LOCKED.  ganesha reports the share-reservation conflict with NFS4ERR_SHARE_DENIED rather than the size op's NFS4ERR_LOCKED, for a size SETATTR and for ALLOCATE/DEALLOCATE through the anonymous stateid.  The object is unchanged either way.  Replaces GD-7-setattr-share-denied.",
 
-        "G4-exchange-id-no-confirmed-r": "RFC 8881 18.35.4 (EXGID4_FLAG_CONFIRMED_R is set for a repeat EXCHANGE_ID of a confirmed owner+verifier).  ganesha does not report CONFIRMED_R on a second EXCHANGE_ID for an already-confirmed client id; it returns the same client id, so the client stays confirmed and replay continues.  Replaces GD-12-exchange-id-confirmed-r.",
 
 
         "G4-bindconn-direction-accepted": "RFC 8881 18.34 (BIND_CONN direction).  The four channel_dir_from_client4 values are FORE=1, BACK=2, FORE_OR_BOTH=3, BACK_OR_BOTH=7 and anything else is NFS4ERR_INVAL; ganesha accepts an out-of-range direction and answers NFS4_OK.  BIND_CONN_TO_SESSION changes no state the model tracks.  Replaces the BIND_CONN arms of GD-25-readdir-bindconn-residual and GD-26-bindconn-link-status.",

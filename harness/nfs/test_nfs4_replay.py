@@ -61,6 +61,8 @@ def make_replayer(cls=r4.Replayer, **attrs):
     r.cur_step = 0
     r.cur_lab = None
     r.history = []
+    r.sess_cache = {}
+    r.replay_cache = {}
     r.verbose = False
     for k, v in attrs.items():
         setattr(r, k, v)
@@ -585,7 +587,7 @@ class StubClient:
     """Answers every COMPOUND with one canned reply."""
 
     def __init__(self, status, results):
-        self.reply = {"status": status, "raw": b"",
+        self.reply = {"status": status, "raw": b"", "stable": b"",
                       "results": [{"status": st} for st in results]}
         self.recalls = []
 
@@ -839,6 +841,144 @@ class PnfsMdsNoLayouts(unittest.TestCase):
         # pNFS still needs the flag.
         with self.assertRaises(r4.CapsSkip):
             self.exchange_id(self.replayer(True), True, False)
+
+
+class KN26Scope(unittest.TestCase):
+    """KN-26 forgives the INVAL knfsd gives a BIND_CONN_TO_SESSION that would
+    change the channels of the connection it arrives on (RFC 8881 18.34.3),
+    and nothing else about the operation."""
+
+    def finding(self, expected, actual, op="SBindConnToSession"):
+        return Finding(op, "status", expected, actual)
+
+    def lookup(self, f):
+        return kd.NFS4.lookup(f, registry_ctx([], make_replayer(), minor=1))
+
+    def test_inval_for_a_status_the_model_called_ok(self):
+        f = self.finding(NFS4_OK, 22)
+        dev = self.lookup(f)
+        self.assertIs(dev, kd.KN_26_BINDCONN_CHANNEL_CHANGE)
+        self.assertTrue(dev.is_reconcilable(f, registry_ctx(
+            [], make_replayer(), minor=1)))
+
+    def test_not_any_other_status(self):
+        self.assertIsNone(self.lookup(self.finding(NFS4_OK, 10052)))
+
+    def test_not_a_server_that_accepts_what_the_model_refuses(self):
+        self.assertIsNone(self.lookup(self.finding(22, NFS4_OK)))
+
+    def test_not_another_operation(self):
+        self.assertIsNone(self.lookup(self.finding(NFS4_OK, 22, "SSecinfo")))
+
+
+class TooBigToCache(unittest.TestCase):
+    """A session granted a smaller reply cache than the harness asked for
+    gets sa_cachethis FALSE on the compounds that can fill it (RFC 8881
+    2.10.6.4): Linux nfsd grants 2 KiB and would answer a READLINK with
+    NFS4ERR_REP_TOO_BIG_TO_CACHE and shorten a READ otherwise."""
+
+    SEQ = {"tag": "RSequence", "value": {"sess": 0, "slot": 0, "seq": 1,
+                                         "cacheThis": True}}
+    PUTFH = {"tag": "RPutfh", "value": 0}
+
+    def replayer(self, granted):
+        return make_replayer(sess_cache={0: granted},
+                             sess={0: b"S" * 16})
+
+    def test_a_small_grant_uncaches_a_read(self):
+        r = self.replayer(2196)
+        for big in ("RRead", "RReadlink", "RReaddir", "RGetxattr"):
+            self.assertTrue(r.too_big_to_cache(
+                [self.SEQ, self.PUTFH, {"tag": big, "value": ()}]), big)
+
+    def test_the_grant_that_was_asked_for_changes_nothing(self):
+        r = self.replayer(r4.c4.SESSION_MAXRESP_CACHED)
+        self.assertFalse(r.too_big_to_cache(
+            [self.SEQ, self.PUTFH, {"tag": "RRead", "value": ()}]))
+
+    def test_a_compound_with_no_large_reply_keeps_the_trace_flag(self):
+        r = self.replayer(2196)
+        self.assertFalse(r.too_big_to_cache(
+            [self.SEQ, self.PUTFH, {"tag": "RGetattr", "value": ()}]))
+
+    def test_an_unknown_grant_or_no_sequence_keeps_the_trace_flag(self):
+        read = {"tag": "RRead", "value": ()}
+        self.assertFalse(self.replayer(None).too_big_to_cache(
+            [self.SEQ, self.PUTFH, read]))
+        self.assertFalse(self.replayer(2196).too_big_to_cache(
+            [self.PUTFH, read]))
+
+    def test_the_flag_that_goes_out(self):
+        r = self.replayer(2196)
+        for uncached, want in ((False, True), (True, False)):
+            r.uncached = uncached
+            wire = r.encode_op(self.SEQ)
+            # sa_cachethis is the last word of the SEQUENCE arguments.
+            self.assertEqual(wire[-4:], struct.pack(">I", want))
+
+
+class SequenceReplayStatusFlags(unittest.TestCase):
+    """A replayed request must come back with the cached reply, but the
+    SEQUENCE result's sr_status_flags describe the callback path and lease
+    now, and Linux nfsd recomputes them on a replay (nfsd4_enc_sequence_replay),
+    so they are not part of the comparison."""
+
+    @staticmethod
+    def reply(flags, tag=b"", rest=b"tail"):
+        pad = (-len(tag)) % 4
+        raw = (struct.pack(">I", 0) + struct.pack(">I", len(tag)) + tag
+               + b"\0" * pad + struct.pack(">I", 2)
+               + struct.pack(">II", r4.c4.OP_SEQUENCE, 0) + b"S" * 16
+               + struct.pack(">IIIII", 4, 0, 31, 31, flags) + rest)
+        return raw, tag, [{"op": r4.c4.OP_SEQUENCE, "status": 0}]
+
+    def test_flags_are_masked(self):
+        a = r4.c4._mask_seq_status_flags(*self.reply(0))
+        b = r4.c4._mask_seq_status_flags(*self.reply(1))
+        self.assertEqual(a, b)
+
+    def test_nothing_else_is_masked(self):
+        a = r4.c4._mask_seq_status_flags(*self.reply(0, rest=b"tail"))
+        b = r4.c4._mask_seq_status_flags(*self.reply(0, rest=b"tall"))
+        self.assertNotEqual(a, b)
+
+    def test_a_tag_shifts_the_flags_word_with_its_padding(self):
+        a = r4.c4._mask_seq_status_flags(*self.reply(0, tag=b"abcde"))
+        b = r4.c4._mask_seq_status_flags(*self.reply(1, tag=b"abcde"))
+        self.assertEqual(a, b)
+
+    def test_a_reply_without_a_sequence_is_untouched(self):
+        raw = b"\x00" * 24
+        self.assertEqual(r4.c4._mask_seq_status_flags(raw, b"", []), raw)
+        self.assertEqual(r4.c4._mask_seq_status_flags(
+            raw, b"", [{"op": r4.c4.OP_SEQUENCE, "status": 10063}]), raw)
+
+
+class ExchangeIdConfirmedR(unittest.TestCase):
+    """EXCHGID4_FLAG_CONFIRMED_R is 0x80000000 (RFC 8881 18.35).  The replayer
+    once read 0x40000000, the client's UPD_CONFIRMED_REC_A, so every server
+    that answered a repeat EXCHANGE_ID correctly was reported as having left
+    the flag clear."""
+
+    def exchange_id(self, model_confirmed, wire_flags):
+        v = {"st": NFS4_OK, "client": 1, "csSeq": 1,
+             "confirmedR": model_confirmed, "pnfsMds": False}
+        wire = {"status": NFS4_OK, "clientid": 0x1234, "sequenceid": 1,
+                "flags": wire_flags}
+        mism = []
+        r = make_replayer(caps={}, clientid={}, cs_base={})
+        r.check_result({"tag": "SExchangeId", "value": v}, wire,
+                       {"cur": None, "saved": None}, mism, None)
+        return mism
+
+    def test_the_top_bit_is_confirmed_r(self):
+        self.assertEqual(r4.EXCHGID4_FLAG_CONFIRMED_R, 0x80000000)
+        self.assertEqual(self.exchange_id(True, 0x80000000), [])
+        self.assertEqual(self.exchange_id(False, 0), [])
+
+    def test_the_update_flag_is_not_confirmed_r(self):
+        self.assertEqual(len(self.exchange_id(True, 0x40000000)), 1)
+        self.assertEqual(self.exchange_id(False, 0x40000000), [])
 
 
 if __name__ == "__main__":
