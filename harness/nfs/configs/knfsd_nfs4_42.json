@@ -2,9 +2,10 @@
   "family": "nfs4",
   "description": "The Linux kernel NFS server at NFSv4.2, exporting ext4 inside the kvm-test-base guest the harness boots. The feature and policy knobs mirror chimera's nfs4_memfs42 cell exactly, so a difference between the two corpora is a difference in what the two servers do and nothing else.",
   "traceStem": "knfsd42",
-  // staleDirLinkFilehandleRegression, not staleFilehandleRegression: this
-  // server can still serve a removed regular file's handle just after its
-  // last CLOSE (see the scenario in quint/nfs/nfs4.qnt).
+  // staleDirLinkFilehandleRegression, not staleFilehandleRegression: before
+  // Linux 6.9 (CI runs 6.8) this server can still serve a removed regular
+  // file's handle just after its last CLOSE (see the scenario in
+  // quint/nfs/nfs4.qnt).
   "scenarios": [{"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
                 {"run": "testStateidRegression", "flavor": "step"},
                 {"run": "staleDirLinkFilehandleRegression", "flavor": "step"}],

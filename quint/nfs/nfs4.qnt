@@ -3008,13 +3008,18 @@ module nfs4 {
 
     // staleFilehandleRegression without the regular file, for a server that
     // still serves a regular file's handle for a moment after its last CLOSE
-    // and its REMOVE.  knfsd is one: its threads are kernel threads, so the
-    // final fput of the file it held for the OPEN is put off to a workqueue
-    // (fs/file_table.c), and REMOVE does not wait for it on a local file
-    // system.  Until it runs, the inode is still cached and the handle still
-    // decodes, so whether the GETATTR after the REMOVE gets NFS4ERR_STALE
-    // depends on timing.  A directory and a symbolic link are never opened,
-    // so their handles are stale as soon as their names go.
+    // and its REMOVE.  knfsd before Linux 6.9 is one: its threads are kernel
+    // threads, so the final fput of the file it held for the OPEN is put off
+    // to a workqueue (fs/file_table.c), and REMOVE does not wait for it on a
+    // local file system.  Until it runs, the inode is still cached and the
+    // handle still decodes, so whether the GETATTR after the REMOVE gets
+    // NFS4ERR_STALE depends on timing.  A directory and a symbolic link are
+    // never opened, so their handles are stale as soon as their names go.
+    // Since 6.9 nfsd closes its files with nfsd_filp_close() (fs/nfsd/vfs.c),
+    // which finishes the last close before returning, so the handle should
+    // be stale as soon as the REMOVE is done.  The knfsd configs use this
+    // scenario because CI runs a 6.8 kernel; on a newer one they can try
+    // staleFilehandleRegression again.
     run staleDirLinkFilehandleRegression =
         staleDirAndLink
             .expect(staleInos == Set(1, 2))
