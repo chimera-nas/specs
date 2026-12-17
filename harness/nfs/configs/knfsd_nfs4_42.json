@@ -30,8 +30,10 @@
 
   // holeTracking: ext4 has a real allocation map, and RFC 7862 15.11 lets a
   // server answer SEEK more precisely than the model's block-granular view.
+  // pnfsMdsNoLayouts: as in knfsd_nfs4_41.json.
   "tolerances": {
-    "holeTracking": true
+    "holeTracking": true,
+    "pnfsMdsNoLayouts": true
   },
 
   "policies": {

@@ -109,6 +109,14 @@
       "doc": "RFC 8881 18.7.3 lets a server answer NFS4ERR_INVAL for an attribute request it cannot satisfy, and the wide GETATTR asks for the whole supported-attribute bitmap precisely to drive the marshaller rather than to read a value -- the model predicts only that the call happens, never what comes back.  With this on the reply carries stAccept: either the server marshals the lot (OK) or it refuses the combination (INVAL), and the compound ends there either way.  Replaces G4-getattr-wide-inval, which asserted the refusal outright; NFS-Ganesha V6.5 answers OK for every object this corpus reaches it with, so the deviation had become a claim the server no longer makes.",
       "note": "Status-only by construction: there is no SGetattrWide comparator arm, so an accepted refusal costs no coverage of the values."
     },
+    "T_PNFS_MDS_NO_LAYOUTS": {
+      "kind": "tolerance",
+      "key": "tolerances.pnfsMdsNoLayouts",
+      "type": "bool",
+      "default": false,
+      "doc": "RFC 8881 13.1 makes a server's pNFS role server-wide (EXCHGID4_FLAG_USE_PNFS_MDS in the EXCHANGE_ID result), while 5.12.1 and 12.6 make layouts a property of each file system (fs_layout_type).  So a metadata server may serve a file system that offers no layouts: LAYOUTGET there MUST answer NFS4ERR_LAYOUTUNAVAILABLE (18.43.3), and GETDEVICEINFO for a device id the server never issued answers NFS4ERR_NOENT (15.2).  The Linux server is such a server: it sets USE_PNFS_MDS whenever it is built with pNFS, whatever the export, and a plain export has no layout types.  With this on, a cell whose pnfs feature is unsupported accepts the MDS flag in EXCHANGE_ID either way, and LAYOUTGET and GETDEVICEINFO accept those answers beside NFS4ERR_NOTSUPP.  The model auto-gates it to MINOR >= 1.  Without it every knfsd 4.1/4.2 trace stops at EXCHANGE_ID on the pnfs capability check.",
+      "note": "Only the two operations the generator sends without a layout are covered: LAYOUTRETURN and LAYOUTCOMMIT need a layout stateid, which a cell without pNFS never holds."
+    },
     "MINOR": {
       "kind": "policy",
       "key": "policies.minor",

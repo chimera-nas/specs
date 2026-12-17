@@ -656,5 +656,43 @@ class AttrsetTimes(unittest.TestCase):
         self.assertEqual(mism, [])
 
 
+
+class PnfsMdsNoLayouts(unittest.TestCase):
+    """Under T_PNFS_MDS_NO_LAYOUTS a server may claim the pNFS MDS role in
+    EXCHANGE_ID (RFC 8881 13.1) while the file system under test offers no
+    layouts.  The flag alone must then not skip the trace; without the
+    tolerance, or with the flag missing where the model expects it, it
+    still does."""
+
+    def exchange_id(self, r, model_pnfs, wire_pnfs):
+        v = {"st": NFS4_OK, "client": 1, "csSeq": 1, "confirmedR": False,
+             "pnfsMds": model_pnfs}
+        flags = r4.c4.EXCHGID4_FLAG_USE_PNFS_MDS if wire_pnfs else 0
+        wire = {"status": NFS4_OK, "clientid": 0x1234, "sequenceid": 1,
+                "flags": flags}
+        mism = []
+        r.check_result({"tag": "SExchangeId", "value": v}, wire,
+                       {"cur": None, "saved": None}, mism, None)
+        return mism
+
+    def replayer(self, tol):
+        return make_replayer(caps={"tolPnfsMdsNoLayouts": tol},
+                             clientid={}, cs_base={})
+
+    def test_tolerated_mds_flag_is_accepted(self):
+        self.assertEqual(self.exchange_id(self.replayer(True), False, True),
+                         [])
+
+    def test_mds_flag_without_the_tolerance_skips(self):
+        with self.assertRaises(r4.CapsSkip):
+            self.exchange_id(self.replayer(False), False, True)
+
+    def test_missing_mds_flag_still_skips(self):
+        # The tolerance widens "unsupported" only; a trace that assumes
+        # pNFS still needs the flag.
+        with self.assertRaises(r4.CapsSkip):
+            self.exchange_id(self.replayer(True), True, False)
+
+
 if __name__ == "__main__":
     unittest.main()

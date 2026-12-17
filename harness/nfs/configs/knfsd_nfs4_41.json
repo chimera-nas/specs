@@ -31,6 +31,15 @@
   // there; measured against the kvm-test-base guest, it answers ISDIR, which
   // is what the model already predicts.
 
+  // pnfsMdsNoLayouts: this server advertises the pNFS MDS role whenever it
+  // is built with pNFS, but the ext4 export offers no layouts, so LAYOUTGET
+  // answers NFS4ERR_LAYOUTUNAVAILABLE and GETDEVICEINFO NFS4ERR_NOENT where
+  // the model says NFS4ERR_NOTSUPP.  Both are conformant (RFC 8881 13.1,
+  // 18.43.3).  Without it every trace stops at EXCHANGE_ID.
+  "tolerances": {
+    "pnfsMdsNoLayouts": true
+  },
+
   "policies": {
     // This cell is a ROOT export: run_nfs_mbt.sh gives ganesha
     // "Pseudo = /" and knfsd "fsid=0", so PUTROOTFH lands on the export

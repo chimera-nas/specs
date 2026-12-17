@@ -902,7 +902,14 @@ class Replayer:
                 self.fnd(mism, tag, "confirmed_r", v["confirmedR"],
                          wire_conf)
             wire_pnfs = bool(wire["flags"] & c4.EXCHGID4_FLAG_USE_PNFS_MDS)
-            if wire_pnfs != v["pnfsMds"]:
+            # T_PNFS_MDS_NO_LAYOUTS: the MDS role is server-wide (RFC 8881
+            # 13.1) and layouts are per file system, so a server may claim
+            # the role and offer no layouts here.  The model then accepts
+            # LAYOUTUNAVAILABLE / NOENT beside NOTSUPP in its stAccept.
+            if wire_pnfs and not v["pnfsMds"] \
+                    and self.caps.get("tolPnfsMdsNoLayouts"):
+                pass
+            elif wire_pnfs != v["pnfsMds"]:
                 self.caps_mismatch(
                     "pnfs", f"trace assumes pnfsMds={v['pnfsMds']}, "
                             f"server advertises {wire_pnfs}")

@@ -46,7 +46,8 @@ module nfs4Test42 {
         T_XATTR_CHANGE = false,
         T_RENEW_LAPSED = false,
         T_RFLAGS_CONFIRM = false,
-        T_WIDE_ATTR_REFUSAL = false
+        T_WIDE_ATTR_REFUSAL = false,
+        T_PNFS_MDS_NO_LAYOUTS = false
     ).* from "./nfs4"
 
     def lastStatus: int =
@@ -759,6 +760,35 @@ module nfs4Test42 {
             .expect(asTestStateid(resAt(1)).codes ==
                     [ E_BAD_STATEID, E_BAD_STATEID ])
             .expect(sdb.opens.get(0).seq == 2)
+
+    // T_PNFS_MDS_NO_LAYOUTS: where pNFS is unsupported, GETDEVICEINFO and
+    // LAYOUTGET predict NFS4ERR_NOTSUPP.  The tolerance adds what an MDS
+    // whose file system has no layouts answers instead (NOENT for a device
+    // id it never issued, LAYOUTUNAVAILABLE, RFC 8881 18.43.3); without it
+    // NOTSUPP is the only answer.  The prediction itself does not move.
+    pure def noPnfsCaps(c: Caps, tol: bool): Caps =
+        c.with("pnfs", false).with("tolPnfsMdsNoLayouts", tol)
+    def noPnfsDevinfo(tol: bool): OpRes =
+        evalCompound(fs, sdb, MINOR, noPnfsCaps(caps, tol), tag,
+                     [ seq0(3), RGetdeviceinfo ]).results[1]
+    def noPnfsLayoutget(tol: bool): OpRes =
+        evalCompound(fs, sdb, MINOR, noPnfsCaps(caps, tol), tag,
+                     [ seq0(3), RPutrootfh, RLookup("f"),
+                       RLayoutget({ rw: false, lo: 0, hi: 1,
+                                    sel: SelAnon }) ]).results[3]
+    run pnfsMdsNoLayoutsTest =
+        testStateidSetup
+            .expect(noPnfsDevinfo(true) ==
+                    SGetdeviceinfo({ st: E_NOTSUPP,
+                                     stAccept: Set(E_NOTSUPP, E_NOENT) }))
+            .expect(noPnfsDevinfo(false) ==
+                    SGetdeviceinfo({ st: E_NOTSUPP,
+                                     stAccept: Set(E_NOTSUPP) }))
+            .expect(asLayoutget(noPnfsLayoutget(true)).st == E_NOTSUPP and
+                    asLayoutget(noPnfsLayoutget(true)).stAccept ==
+                        Set(E_NOTSUPP, E_LAYOUTUNAVAILABLE))
+            .expect(asLayoutget(noPnfsLayoutget(false)).stAccept ==
+                    Set(E_NOTSUPP))
 
     // After CLOSE the stateid designates nothing.
     run testStateidClosedTest =
@@ -1893,7 +1923,8 @@ module nfs4Test40 {
         T_XATTR_CHANGE = false,
         T_RENEW_LAPSED = false,
         T_RFLAGS_CONFIRM = false,
-        T_WIDE_ATTR_REFUSAL = false
+        T_WIDE_ATTR_REFUSAL = false,
+        T_PNFS_MDS_NO_LAYOUTS = false
     ).* from "./nfs4"
 
     def lastStatus: int =

@@ -127,6 +127,18 @@ module nfs4 {
     // every attribute the server advertises.  See opGetattrWide.
     const T_WIDE_ATTR_REFUSAL: bool
 
+    // TOLERANCE: a server's pNFS role is server-wide, set by EXCHANGE_ID
+    // (RFC 8881 13.1), but layouts are per file system (fs_layout_type,
+    // 5.12.1, 12.6).  So a server can advertise EXCHGID4_FLAG_USE_PNFS_MDS
+    // and still offer no layouts on the file system under test: LAYOUTGET
+    // then MUST answer NFS4ERR_LAYOUTUNAVAILABLE (18.43.3), and a
+    // GETDEVICEINFO for a device id it never issued answers NFS4ERR_NOENT
+    // (15.2 lists it).  The Linux server is one: it sets the flag whenever
+    // it is built with pNFS, whatever the export.  With this on, a cell whose
+    // pNFS feature is unsupported accepts the flag in either state and those
+    // two answers beside NFS4ERR_NOTSUPP.  Off below 4.1, which has no pNFS.
+    const T_PNFS_MDS_NO_LAYOUTS: bool
+
 
 
     // HAZARDS: input patterns the implementation under test cannot SURVIVE.
@@ -295,7 +307,8 @@ module nfs4 {
             tolXattrChange: T_XATTR_CHANGE,
             tolRenewLapsed: T_RENEW_LAPSED,
             tolRflagsConfirm: T_RFLAGS_CONFIRM and MINOR >= 1,
-            tolWideAttrRefusal: T_WIDE_ATTR_REFUSAL
+            tolWideAttrRefusal: T_WIDE_ATTR_REFUSAL,
+            tolPnfsMdsNoLayouts: T_PNFS_MDS_NO_LAYOUTS and MINOR >= 1
         }
         all {
             // ref: in-memory share roots are 0777; the root mode is not
