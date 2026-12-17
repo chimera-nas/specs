@@ -17,10 +17,13 @@
   // still fails on that handle's type.  The same server also hands an
   // existing lock-owner its lock stateid back on new_lock_owner=TRUE; the
   // walk reaches that often, and the scenario pins the seqids after it.
+  // staleDirLinkFilehandleRegression, not staleFilehandleRegression, as
+  // in knfsd_nfs4_41.json.
   "scenarios": [{"run": "unconfirmedOwnerReopenRegression", "flavor": "step"},
                 {"run": "unconfirmedOwnerReopenOrphanCfhRegression", "flavor": "step"},
                 {"run": "lockNewOwnerReusesStateRegression", "flavor": "step"},
-                {"run": "exclusiveCreateAttrsetRegression", "flavor": "step"}],
+                {"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
+                {"run": "staleDirLinkFilehandleRegression", "flavor": "step"}],
 
   // Only the 4.0 walk RENAMEs through a symbolic-link directory handle, which
   "tolerances": {

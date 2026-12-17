@@ -4,7 +4,8 @@
   "traceStem": "ganesha41",
   "scenarios": [{"run": "openExclusiveOverDirRegression", "flavor": "step"},
                 {"run": "compoundTagTooLongRegression", "flavor": "step"},
-                {"run": "exclusiveCreateAttrsetRegression", "flavor": "step"}],
+                {"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
+                {"run": "staleFilehandleRegression", "flavor": "step"}],
 
   "features": {
     "pnfs": "unsupported",

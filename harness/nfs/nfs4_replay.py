@@ -91,6 +91,14 @@ from deviations import Finding  # noqa: E402
 import deviations as dv  # noqa: E402
 
 BLOCK_SIZE = 8192
+
+# What RPutfhBad sends: bytes no server issued as a filehandle.  The length is
+# an ordinary one on purpose -- an empty handle is NFS4ERR_NOFILEHANDLE to
+# knfsd and one over NFS4_FHSIZE (128) is a decode error, and neither is the
+# NFS4ERR_BADHANDLE under test.  The first byte is not 1 either: knfsd reads
+# it as the handle's version, and a version-1 handle naming an unknown export
+# is NFS4ERR_STALE there, which is a different (and equally correct) refusal.
+BAD_FH = b"\xee" * 32
 LOCK_BYTES = 8
 TO_EOF = 0xffffffffffffffff
 
@@ -526,7 +534,12 @@ class Replayer:
             # onto the pseudo-root instead; see P_ROOT_EXPORT.
             return c4.enc_putfh(self.fh[0])
         if tag == "RPutfh":
+            # A removed inode's handle is still in self.fh -- nothing ever
+            # drops one -- so a stale PUTFH sends the handle the server
+            # issued while the object lived.
             return c4.enc_putfh(self.real_fh(v))
+        if tag == "RPutfhBad":
+            return c4.enc_putfh(BAD_FH)
         if tag == "RGetfh":
             return c4.enc_getfh()
         if tag == "RSavefh":
@@ -1293,19 +1306,26 @@ class Replayer:
             eop = ops[i]["tag"] if i < len(ops) else "?"
             if eop == "RPutfh":
                 ctx["cur"] = ops[i]["value"]
+            elif eop == "RPutfhBad":
+                ctx["cur"] = None
             elif eop == "RPutrootfh":
                 ctx["cur"] = 0
             elif eop == "RSavefh":
                 ctx["saved"] = ctx["cur"]
             elif eop == "RRestorefh":
                 ctx["cur"] = ctx["saved"]
+            accepted = self.tol_status
             self.check_result(exp_results[i], rep["results"][i], ctx,
                               mism, ops[i] if i < len(ops) else None)
+            ast = rep["results"][i]["status"]
+            if self.tol_status > accepted and ast != NFS4_OK:
+                self.check_accepted_error_ends(i, ast, rep, mism)
 
         # The compound's status IS its last result's, and a compound ends at
         # the first op that fails -- so when an op answered with a status the
         # model itself listed as conformant, both the compound status and the
         # result count follow from that one acceptance and say nothing new.
+        # An accepted error has been held to exactly that just above.
         if not self.tol_status:
             if len(rep["results"]) != len(exp_results):
                 self.fnd(mism, "compound", "results", len(exp_results),
@@ -1328,6 +1348,24 @@ class Replayer:
 
         self.reconcile(idx, lab, ops, mism)
         return rep
+
+    def check_accepted_error_ends(self, i, ast, rep, mism):
+        """An error the model accepted at result i stops the comparison of
+        the compound's length and status, so hold the reply to what makes
+        that safe: the error must be the last result, and the compound's
+        status must be that error (RFC 7530 15.2.4 / RFC 8881 16.2.3: "if
+        an operation incurred an error then the status value will be the
+        same error value").  Without this, an early refusal followed by
+        more results, or with NFS4_OK as the compound status, would pass."""
+        nres = len(rep["results"])
+        if i != nres - 1:
+            self.fnd(mism, "compound", "results", i + 1, nres,
+                     f"result {i} answered accepted error {ast} and the "
+                     f"compound went on: statuses "
+                     f"{[r['status'] for r in rep['results']]}")
+        if rep["status"] != ast:
+            self.fnd(mism, "compound", "status", ast, rep["status"],
+                     f"result {i} answered accepted error {ast}")
 
     def reconcile(self, idx, lab, ops, findings):
         """Run every finding through the deviation registry.  A status
