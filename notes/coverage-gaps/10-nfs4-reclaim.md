@@ -30,8 +30,8 @@ client is about to reclaim.
 
 ## What the model has today
 
-More than an earlier version of this doc said. The model has **half** of
-grace: the per-client rule, without the restart that gives it meaning.
+The model has **half** of grace: the per-client rule, without the restart
+that gives it meaning.
 
 **Present** (all in `quint/nfs/`):
 
@@ -46,8 +46,12 @@ grace: the per-client rule, without the restart that gives it meaning.
   that tests `not(...reclaimDone)` and emits `E_GRACE`. Its comment explains
   why LOCK needs no twin: lock state requires an open stateid.
 - **Generator support**: `reclaimPending`, `reclaimComplete`,
-  `openBeforeReclaim`, `reclaimAgain` and `reclaimFirst` in `nfs4.qnt`. Every
-  step flavour is wrapped as `if (reclaimPending) reclaimFirst else ...`.
+  `openBeforeReclaim`, `reclaimAgain` and `reclaimFirst` in `nfs4.qnt`. Nine
+  of the eleven step flavours are wrapped as
+  `if (reclaimPending) reclaimFirst else ...`. The other two, `stepPnfs` and
+  `stepData42`, are not: they carry `reclaimComplete` inside their own
+  `any { }` list. Anyone changing the wrapper for Route B has to handle
+  those two separately.
 - **Baseline buckets**: `v4:SOpen:GRACE` and `v4:compound:GRACE` are in
   `nfs4_coverage_baseline.txt`.
 - **Lease loss** as an explicit event: `leaseLost` and `leaseLostOf` in
@@ -89,20 +93,35 @@ setting. Read it before designing this:
 
 This is a design task before it's a coding task. Two routes:
 
-### Route A: grace as a constant (small, and replayable today)
+### Route A: grace as a constant (small in the model; needs launcher changes to replay)
 
 Copy NLM. A constant such as `P_IN_GRACE` says the whole trace runs inside
 a server's grace window with nothing to reclaim.
 
-- Non-reclaim OPEN and LOCK answer `GRACE` for the whole trace.
-- OPEN `CLAIM_PREVIOUS` answers `RECLAIM_BAD`, because the server has no
-  record of the client.
+- A non-reclaim OPEN answers `GRACE` for the whole trace. LOCK is not
+  reachable this way: with no OPEN ever succeeding there is no open stateid
+  to lock through.
+- OPEN `CLAIM_PREVIOUS` is refused, because the server has no record of the
+  client. The refusal needs an accept set: a server may answer
+  `NFS4ERR_RECLAIM_BAD`, or `NFS4ERR_NO_GRACE` if it treats every reclaim
+  after a restart as unsafe (RFC 7530 §9.6.3.4.3).
 - After RECLAIM_COMPLETE, a reclaim answers `NO_GRACE`.
 
 It adds the reclaim request kinds, three unused error codes and their
-harness encoding, without a restart. A harness can replay it against a
-freshly started server with a long grace period. It finds no data-loss bugs,
-but it lays the wire-level groundwork.
+harness encoding, without a restart. It finds no data-loss bugs, but it
+lays the wire-level groundwork.
+
+**It is not replayable today**, because the harness is set up to avoid
+grace:
+
+- `harness/nfs/run_nfs_mbt.sh` starts ganesha with `Graceless = true`;
+- the knfsd guest sets grace and lease together to `SPECS_KVM_GRACE`
+  (10 seconds by default);
+- `nfs4_replay.py` retries any `GRACE` the model did not predict
+  (`RETRY_GRACE_MAX`).
+
+So Route A needs the launchers to start a server with a grace period long
+enough to hold a trace, per cell, before any of its traces can be replayed.
 
 ### Route B: a restart event (large)
 
@@ -119,7 +138,7 @@ but it lays the wire-level groundwork.
    | non-reclaim OPEN or LOCK | grace on | `GRACE` |
    | READ, WRITE, SETATTR(size) | grace on, could conflict with reclaimable state | `GRACE` |
    | reclaim | grace on, state is in `previous` | `OK` |
-   | reclaim | grace on, state not in `previous` | `RECLAIM_BAD` |
+   | reclaim | grace on, state not in `previous` | `RECLAIM_BAD`, or `NO_GRACE` (accept set, as in Route A) |
    | reclaim | grace on, another client already holds a conflict | `RECLAIM_CONFLICT` |
    | reclaim | grace off, or after this client's RECLAIM_COMPLETE | `NO_GRACE` |
 
@@ -147,9 +166,11 @@ Route A can land first and Route B can build on its request kinds.
 - How does the existing per-client gate combine with a server-wide flag?
   One reading: the per-client gate is the server-wide rule seen by a client
   that arrived after grace ended.
-- How does it interact with the duplicate request cache? A grep of
-  `quint/nfsdrc/` for restart, reboot, grace and crash finds nothing.
-- DELEGPURGE ([gap 9](09-nfs4-missing-ops.md)) only means something here.
+- The duplicate request cache does not come into it:
+  `quint/nfsdrc/README.md` ("What is deliberately not here") rules out
+  persistence of the cache across a server restart.
+- DELEGPURGE does not belong here. It is part of delegation recovery after
+  a client restart; see its row in [gap 9](09-nfs4-missing-ops.md).
 
 ## Done when
 
@@ -161,6 +182,7 @@ Route A can land first and Route B can build on its request kinds.
 
 ## References
 
-- RFC 8881 §8.4.2, §8.4.2.1, §18.51 (RECLAIM_COMPLETE), §18.16 (OPEN claim
-  types), §18.10 (LOCK). RFC 7530 §9.6.2, §16.5 (DELEGPURGE). Local copies
-  in `notes/rfc/`.
+- [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881) §8.4.2, §8.4.2.1,
+  §18.51 (RECLAIM_COMPLETE), §18.16 (OPEN claim types), §18.10 (LOCK).
+- [RFC 7530](https://www.rfc-editor.org/rfc/rfc7530) §9.6.2, §9.6.3.4.3
+  (which error a server may give a reclaim it cannot honour).

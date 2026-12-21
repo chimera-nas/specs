@@ -27,8 +27,9 @@ matter for a NAS:
 | `FSCTL_GET_REPARSE_POINT` / `SET_` | Symlinks and reparse data. |
 | `FSCTL_VALIDATE_NEGOTIATE_INFO` | Protocol security check. Out of scope with authentication. |
 
-The MS-* section numbers and statuses here have not been checked against
-the documents.
+MS-SMB2 §3.3.5.15.6 (the access rules for the copy-chunk pair) was checked
+in review of this doc. The other MS-* section numbers and statuses here have
+not been checked against the documents.
 
 ## What the model has today
 
@@ -37,8 +38,8 @@ the documents.
 - **The fs core already has the state.** smb2 imports
   `quint/nfs/nfs4_fs.qnt`, where a file's blocks are
   `BlockContent = BHole | BZero | BData(int)`: a hole, an allocated block
-  that reads as zero, or data. This answers an open question from an
-  earlier version of this doc: the core tracks allocation, not only size.
+  that reads as zero, or data. So the core tracks allocation, not only
+  size.
 - **The fs core already has the operations**, written for nfs4:
 
   | fs core function | nfs4 op that uses it | SMB FSCTL it would serve |
@@ -46,9 +47,10 @@ the documents.
   | `fsDeallocate` | DEALLOCATE | `FSCTL_SET_ZERO_DATA` |
   | `fsAllocate` | ALLOCATE | (allocation info, see [gap 6](06-smb2-info-classes.md)) |
   | `fsSeek` | SEEK | `FSCTL_QUERY_ALLOCATED_RANGES` (as a starting point) |
-  | `fsCopyBlocks` | COPY, CLONE | `FSCTL_SRV_COPYCHUNK`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE` |
+  | `fsCopyBlocks` | CLONE (`opClone` is its only caller) | `FSCTL_DUPLICATE_EXTENTS_TO_FILE`. It keeps source holes as holes, which is a reflink's effect. |
+  | `fsReadData` then `fsWrite` | COPY (`opCopy`) | `FSCTL_SRV_COPYCHUNK`: a copy reads the source's bytes and writes them. |
 
-  No file under `quint/smb2/` calls any of the four today.
+  No file under `quint/smb2/` uses any of these for an FSCTL today.
 - **nfs4 has already met the precision problem.** A real filesystem reports
   holes at its own granularity, not the model's. nfs4 handles this with a
   tolerance (`holeTracking` in `harness/nfs/configs/`, `T_HOLE_TRACKING` in
@@ -116,9 +118,14 @@ the target with a list of chunks.
 - Limits on chunk count, chunk size and total size are server settings,
   reported back in the reply when a request exceeds them
   (`INVALID_PARAMETER` plus the limits). They are policy constants.
-- `COPYCHUNK` needs read access on the source handle; `COPYCHUNK_WRITE`
-  doesn't check it the same way. Read §3.3.5.15.6 for the exact rules.
-- The data effect is `fsCopyBlocks`.
+- Access (MS-SMB2 §3.3.5.15.6): both codes require `FILE_READ_DATA` on the
+  source handle and `FILE_WRITE_DATA` or `FILE_APPEND_DATA` on the
+  destination. The difference between them is that `FSCTL_SRV_COPYCHUNK`
+  also requires `FILE_READ_DATA` on the **destination**;
+  `FSCTL_SRV_COPYCHUNK_WRITE` does not.
+- The data effect is what `opCopy` does in nfs4: `fsReadData` on the source
+  range, then `fsWrite` on the destination. It is not `fsCopyBlocks`, which
+  keeps holes and belongs to `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
 
 ### Later
 

@@ -39,16 +39,24 @@ PRs. The reference for each is its Linux man page; there is no RFC.
 keeps `opRename`'s path resolution in one place. `RfBoth` exists only to
 reach the `EINVAL` arm.
 
-**Outcomes.** Path-resolution errors come first and are unchanged.
+**Outcomes.** Path-resolution errors come first and are unchanged. The rows
+are in the order the checks have to run:
 
 | Flags | Condition | Result |
 |-------|-----------|--------|
-| NOREPLACE | target exists | `EEXIST` |
+| any flag | filesystem lacks support (`F_RENAME2` unsupported) | `EINVAL` |
+| NOREPLACE and EXCHANGE together | always | `EINVAL` |
+| NOREPLACE | target exists, **including** when it is the source's own entry or another hard link to the same file | `EEXIST` |
 | NOREPLACE | target absent | same as plain rename |
 | EXCHANGE | target absent | `ENOENT` |
 | EXCHANGE | both exist | the two directory entries swap |
-| NOREPLACE and EXCHANGE together | always | `EINVAL` |
-| any flag | filesystem lacks support (`F_RENAME2` unsupported) | `EINVAL` |
+
+**Where the new arms go in `opRename`.** Today `opRename` answers `OK` for
+its `noop` case (old and new are the same entry, or hard links to one file)
+before anything else. With NOREPLACE that case is `EEXIST` (measured on
+Linux in review of this doc), so the NOREPLACE arm has to come **before**
+the `noop` check, not after it. Placed after, it would be wrong for exactly
+that case.
 
 **EXCHANGE is the real work.** Things plain rename never has to do:
 
@@ -68,10 +76,20 @@ a wrong link count; run `quint run --invariant inv` early.
 **Generator.** In `posix.qnt`, extend the rename action to draw a flag.
 Bias toward existing targets, or EXCHANGE will almost always hit `ENOENT`.
 
-**Harness.** Python has no `renameat2` wrapper. `harness/posix/posix_driver.py`
-needs `ctypes` and `syscall(SYS_renameat2, ...)`; the syscall number differs
-by architecture. Add a `do_...` handler beside the existing ones (they are
-dispatched from `handle`).
+**Harness.** Python has no `renameat2` wrapper, but no raw syscall is
+needed. `harness/posix/posix_driver.py` already has
+`libc = ctypes.CDLL(None, use_errno=True)` and issues rename through
+`libc.renameat`. glibc exports `renameat2`, so
+`libc.renameat2(olddirfd, old, newdirfd, new, flags)` works on every
+architecture. Declare its `argtypes` beside `libc.renameat`'s and pass the
+flags in the existing rename handler.
+
+**In chimera.** chimera replays the posix corpus in six cells
+(`src/posix/tests/quint/configs/{memfs,disk,nfs3,nfs4,smb,fuse}.json`)
+through its own replayers and its own POSIX library. Adding `flags` to
+`RRename` changes a request those replayers already parse, so they have to
+learn the field in the same step, and each config has to take a position on
+`F_RENAME2` (feature keys default to `explore`).
 
 ## 5b. flock(2)
 
@@ -89,8 +107,7 @@ not to the process, and is independent of `fcntl` record locks.
   (`quint/posix/posix_state.qnt`) is `locks: (Pid, Ino) -> (int -> LockT)`:
   keyed by process and inode.
 - **No OFD locks.** There is no `F_OFD_SETLK`, `F_OFD_SETLKW` or
-  `F_OFD_GETLK`. An earlier version of this doc said OFD locks were
-  modelled; that was wrong.
+  `F_OFD_GETLK`.
 - **Open file descriptions are tracked**, which is the part flock needs:
   `ofds: OfdId -> Ofd` in `Pstate`, with `Ofd = { ino, offset, acc, appendF }`.
   `dup` makes a second descriptor for the same `OfdId`; a second `open`
@@ -134,8 +151,15 @@ not by `(Pid, Ino)`, so it can't reuse the record-lock table.
   fails may leave the description with **no** lock at all. Easy to get
   wrong; see the open questions.
 - **`flock` and `fcntl` locks don't interact** on a Linux local filesystem.
-  On NFS they do, since the client emulates one with the other. A note for
-  the nfs models, not for this one.
+  Over a network filesystem they do, and that belongs to **this** model:
+  the nfs3 and nfs4 models are wire models and have no flock, and the place
+  where the transport changes what a POSIX call does is here (`posixNfs3`,
+  `posixNfs4` and `posixSmb` in `posix_run.qnt`, and chimera's nfs3, nfs4
+  and smb posix cells). Over NFS the client emulates flock with fcntl
+  byte-range locks, so the two do interact, and an exclusive lock needs the
+  file open for writing (`flock(2)`, NOTES). SMB is similar since
+  Linux 5.5. That wants a policy per transport profile, alongside the ones
+  those profiles already bind.
 
 **Blocking.** Follow `CSetlkw`: generate the blocking form only when no
 conflict exists, and generate conflicts only with `nb: true`.
@@ -145,7 +169,9 @@ model has two processes, so conflicts between processes and between two
 opens in one process are both reachable.
 
 **Harness.** `fcntl.flock` in Python's standard library; a `do_flock`
-handler in `posix_driver.py` and an arm in `posix_replay.py`.
+handler in `posix_driver.py` and an arm in `posix_replay.py`. chimera's
+posix replayers and POSIX library need the new request kind too, as for
+renameat2 above.
 
 ### Related: OFD locks
 
@@ -167,3 +193,5 @@ the [tracker](README.md) under "seen but not yet written up".
 
 - Tests for every row of both outcome tables, the posix `_run` instances
   simulate clean, and the ext4 harness replays both.
+- chimera's six posix cells replay the changed `RRename` and the new
+  `RFlock`, each with its feature and policy keys stated.

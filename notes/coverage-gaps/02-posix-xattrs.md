@@ -19,8 +19,9 @@ Linux extended attributes: `setxattr`, `getxattr`, `listxattr` and
 (file-descriptor) forms. They are named values attached to an inode. They
 are Linux behaviour, not POSIX; the model already covers other Linux-only
 calls (`fallocate`, `copy_file_range`). References: `xattr(7)` and the man
-page for each call. There is no RFC for the local calls; RFC 8276 covers
-the NFSv4 operations and is in `notes/rfc/`.
+page for each call. There is no RFC for the local calls;
+[RFC 8276](https://www.rfc-editor.org/rfc/rfc8276) covers the NFSv4
+operations.
 
 ## What the model has today
 
@@ -58,35 +59,55 @@ across with it.
 ### Requests
 
 ```
-| RSetxattr({ dfd, pth, follow, name, sym, how })    // how: XCreate | XReplace | XEither
-| RGetxattr({ dfd, pth, follow, name })
-| RListxattr({ dfd, pth, follow })
-| RRemovexattr({ dfd, pth, follow, name })
+| RSetxattr({ pth, follow, name, sym, how })    // how: XCreate | XReplace | XEither
+| RGetxattr({ pth, follow, name })
+| RListxattr({ pth, follow })
+| RRemovexattr({ pth, follow, name })
 ```
+
+No `dfd`: the xattr calls have no `*at` form (`os.setxattr` and friends take
+no `dir_fd`), and the model's convention is to carry `dfd` only where the
+harness can issue an `*at` call. `RTruncate` and `RStatfs` carry none for
+the same reason.
 
 `follow: false` is the `l*` form. Add the `f*` forms (`RFsetxattr({ fd, ... })`
 and so on) only if the first PR has room; they add `EBADF` and little else.
 
 ### Outcomes
 
-Path-resolution errors come first, from `resolve`, unchanged. Then:
+Path-resolution errors come first, from `resolve`, unchanged. Then, **in
+this order** (the order of the rows is the order of the checks):
 
 | Call | Condition | errno |
 |------|-----------|-------|
 | any | `F_XATTR` unsupported | `ENOTSUP` |
+| set, remove | `user.` name on a symlink (`follow: false`), a FIFO or a device node | `EPERM` |
+| get | `user.` name on a symlink (`follow: false`) | `ENODATA` |
+| set, remove | `user.` name on a sticky directory, and the caller is neither its owner nor privileged | `EPERM` |
 | set, remove | no write permission on the file (`mayWrite`) | `EACCES` |
 | get | no read permission (`mayRead`) | `EACCES` |
 | set | `XCreate` and the name exists | `EEXIST` |
 | set | `XReplace` and the name is absent | `ENODATA` |
 | get, remove | the name is absent | `ENODATA` |
-| set, on a symlink with `follow: false`, `user.` namespace | always | `EPERM` |
-| set, on a FIFO or device node, `user.` namespace | always | `EPERM` |
-| set, on a sticky directory, caller is not the owner | always | `EPERM` |
 | otherwise | | success |
 
-The three `EPERM` rows are from `xattr(7)`: user attributes are allowed only
-on regular files and directories, and a sticky directory restricts them to
-its owner. Confirm each on a real kernel before modelling it.
+The `EPERM` rows are from `xattr(7)`: user attributes are allowed only on
+regular files and directories, and a sticky directory restricts them to its
+owner. Three points were measured on Linux (overlayfs, unprivileged caller)
+in review of this doc, and the table follows them:
+
+- `removexattr` gets `EPERM` on a symlink and on a FIFO, as `setxattr` does.
+  It is not `ENODATA`.
+- The file-type check comes before the permission check and before the
+  name lookup: a set on a mode-0444 FIFO is `EPERM`, not `EACCES`, and an
+  `XATTR_REPLACE` of an absent name on a symlink is `EPERM`, not `ENODATA`.
+- A get on a symlink with `follow: false` is `ENODATA`.
+
+The sticky-directory row does not apply to every caller: `xattr(7)` exempts
+a caller with the appropriate capability, and the model has a root process
+(`F_ROOT`). Where that row sits relative to the two `EACCES` rows, and what
+a get answers on a FIFO or a device node, were not measured; confirm both on
+a real kernel before modelling them.
 
 Not modelled at first: `ERANGE` (caller's buffer too small) and `E2BIG`
 (value too large). Both need a size for the abstract value. If wanted later,
@@ -119,11 +140,20 @@ for nfs4.
 
 ### Harness
 
-`os.setxattr`, `os.getxattr`, `os.listxattr` and `os.removexattr` in
-`harness/posix/posix_driver.py`, one `do_...` handler each (they take
-`follow_symlinks=`); arms in `posix_replay.py`; the feature key in
-`harness/posix/configs/ext4.json`. The harness maps a value symbol to bytes
-the way it does for file blocks.
+**In this repo.** `os.setxattr`, `os.getxattr`, `os.listxattr` and
+`os.removexattr` in `harness/posix/posix_driver.py`, one `do_...` handler
+each (they take `follow_symlinks=`); arms in `posix_replay.py`; the feature
+key in `harness/posix/configs/ext4.json`. The harness maps a value symbol to
+bytes the way it does for file blocks.
+
+**In chimera.** chimera replays the posix corpus in six cells
+(`src/posix/tests/quint/configs/{memfs,disk,nfs3,nfs4,smb,fuse}.json`)
+through its own replayers and its own POSIX library, and that library has no
+xattr call. The existing feature keys default to `explore`, so each of those
+configs has to take a position on a new `F_XATTR`: `unsupported` until the
+library can make the call, then whatever each backend really does. As with
+the nfs4 replayer in [gap 1](01-nfs4-test-stateid.md), a new request kind
+has to land in chimera's replayers together with the model change.
 
 ## Open questions
 
@@ -142,3 +172,5 @@ the way it does for file blocks.
   hard-link and ctime tests.
 - The posix `_run` instances still simulate clean.
 - The ext4 harness replays xattr traces.
+- Each of chimera's six posix cells states `F_XATTR`, and its suite passes
+  with the new request kinds in the corpus.

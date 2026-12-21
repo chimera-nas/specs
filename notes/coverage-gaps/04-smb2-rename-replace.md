@@ -15,11 +15,12 @@ SPDX-License-Identifier: MIT
 An SMB2 rename is a SET_INFO with `FileRenameInformation`. It carries a flag,
 `ReplaceIfExists`. When the flag is false, a rename onto an existing name
 fails with `STATUS_OBJECT_NAME_COLLISION`. When it is true, the existing file
-is replaced, unless something stops it. MS-FSA §2.1.5.14.11 defines both.
+is replaced, unless something stops it. MS-FSA §2.1.5.15.12
+(FileRenameInformation) defines both.
 
-The MS-FSA details below are from the model's own comments and from memory.
-They have **not** been checked against the document. Read §2.1.5.14.11
-before writing any arm.
+That is the section number in the current revision of MS-FSA. The model's
+own comments cite the same text under its older number, §2.1.5.14.11. The
+outcome table below was checked against §2.1.5.15.12 in review of this doc.
 
 ## What the model has today
 
@@ -68,24 +69,37 @@ trace keeps its meaning.
 
 Check order: source handle lacks DELETE first (unchanged), then:
 
-| Target is | Condition | Expected status | Confidence |
-|-----------|-----------|-----------------|------------|
-| the same file (same name, or a hard link to it) | always | `SUCCESS`, nothing changes | check MS-FSA |
-| a directory | always | `ACCESS_DENIED` | the model's comment says "MS rename does not replace directories"; status unchecked |
-| a file with any open handle | always | `ACCESS_DENIED` | unchecked |
-| a file marked delete-pending | always | check MS-FSA | unknown |
-| a file with no open handle | always | `SUCCESS`; the target's directory entry is replaced | high |
+The rows are in the order MS-FSA §2.1.5.15.12 tests them:
 
-The third row is what makes this tractable. If a target with open handles
-is always refused, then a successful replace never leaves handles pointing
-at a dead file, and the objection in the evaluator's comment (about
-identity and handles) does not arise for files.
+| Target is | Expected status | Notes |
+|-----------|-----------------|-------|
+| the source's own name | `SUCCESS`, nothing changes | |
+| another hard link to the same file | `SUCCESS`, and **not** a no-op | `RemoveTargetLink` and `AddTargetLink` become FALSE, but the source link is still removed: the source name disappears and the link count drops by one. `fsRename` treats this case as the POSIX no-op, so it does not give the right answer here. Unreachable until the model can create a hard link ([gap 6](06-smb2-info-classes.md), `FileLinkInformation`). |
+| a directory | `ACCESS_DENIED` | The model's comment says "MS rename does not replace directories". |
+| a read-only file | `ACCESS_DENIED` | |
+| a file marked delete-pending | `STATUS_DELETE_PENDING` | Tested before the open-handle check below. |
+| a file with an open handle, and no oplock on it to break | `ACCESS_DENIED` | |
+| a file with an open handle that holds an oplock | the server breaks the oplock first | The outcome then depends on the break; see below. |
+| a file with no open handle | `SUCCESS`; the target's directory entry is replaced | |
+
+The open-handle rows decide how tractable this is. If a target with open
+handles were always refused, a successful replace would never leave handles
+pointing at a dead file, and the objection in the evaluator's comment (about
+identity and handles) would not arise for files. But the refusal is only
+"if there was not an oplock to be broken": with an oplock on the target the
+server breaks it and the rename can go on. So the caching flavours
+(oplocks and leases on the target) have to be worked through before relying
+on that argument. A first version can keep the generator to targets that
+are closed, or open with no oplock or lease.
 
 ### State changes on a successful replace
 
-- `fsRename` already does the filesystem part. The target loses one link;
-  its other hard links survive.
-- No `Open` refers to the target (third row), so nothing to rewrite there.
+- `fsRename` already does the filesystem part for a target that is a
+  different file: the target loses one link; its other hard links survive.
+  It does not do it for a target that is another link to the source (second
+  row of the table).
+- With the generator kept to targets that have no open handle, no `Open`
+  refers to the target, so there is nothing to rewrite there.
 - If the target had a lease held by a **closed** handle's key, check whether
   the model keeps lease state past the last close. If it does, it must be
   dropped.
@@ -97,9 +111,9 @@ Today a rename emits `EV_RENAMED_FILE` or `EV_RENAMED_DIR` through
 `stEmitEv`. A replace also removes a file from the target directory. Whether
 a real server reports that as a separate REMOVED record, folds it into the
 rename pair, or reports nothing is the kind of thing servers differ on. The
-existing deviations SD-10, SD-11 and SD-12 in
-`harness/samba/samba_deviations.py` are all CHANGE_NOTIFY differences, so
-expect a new one here. Measure Samba before deciding what the model says.
+three entries left in `harness/samba/samba_deviations.py` (SD-10, SD-11 and
+SD-12) are all CHANGE_NOTIFY differences, so expect a new one here. Measure
+Samba before deciding what the model says.
 
 ### Generator
 
@@ -118,9 +132,9 @@ In `smb2Test.qnt`, one per row of the table, plus:
 
 ### Harness
 
-`req_set_rename` in `harness/samba/smb2_wire.py` builds the request by hand.
-It needs a `replace` argument that sets the `ReplaceIfExists` byte. The arm
-in `smb2_replay.py` passes it through.
+`req_set_rename` in `harness/samba/smb2_wire.py` already takes it:
+`def req_set_rename(fid, new_name, replace_if_exists=False)`. Only the arm in
+`smb2_replay.py` needs to pass the model's flag through.
 
 ## Open questions
 
@@ -138,5 +152,9 @@ in `smb2_replay.py` passes it through.
 - Every row of the outcome table has a test, and the `_run` instances
   simulate clean.
 - The Samba suite (`ctest -L samba`, Linux only) passes, or any new
-  divergence is recorded in `quint/smb2/corpus.schema.json` and
-  `harness/samba/samba_deviations.py` with a citation.
+  divergence is recorded as a deviation: the id with its citation in
+  `quint/smb2/corpus.schema.json`, a branch in `smb2_ops.qnt` guarded on it,
+  and the id in the cell config's `deviations` (see the
+  [tracker](README.md#what-adding-coverage-involves)).
+  `harness/samba/samba_deviations.py` is not the place: its header says it
+  now holds only the CHANGE_NOTIFY entries the model cannot express.

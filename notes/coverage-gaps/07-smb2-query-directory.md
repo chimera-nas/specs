@@ -11,7 +11,7 @@ SPDX-License-Identifier: MIT
 
 ## What it is
 
-QUERY_DIRECTORY (MS-SMB2 §2.2.33, §3.3.5.18; behaviour in MS-FSA §2.1.5.5)
+QUERY_DIRECTORY (MS-SMB2 §2.2.33, §3.3.5.18; behaviour in MS-FSA §2.1.5.6.3)
 lists a directory through an open directory handle. Every Explorer window and
 every `dir` uses it. The request carries:
 
@@ -25,8 +25,9 @@ The server keeps a cursor on the handle, so listing a big directory takes
 several requests. It ends with `STATUS_NO_MORE_FILES`. A first call that
 matches nothing gets `STATUS_NO_SUCH_FILE`.
 
-The MS-* section numbers and statuses here have not been checked against
-the documents.
+§2.1.5.6.3 is the section number in the current revision of MS-FSA, and the
+cursor table in 7b was checked against it in review of this doc. The other
+MS-* section numbers here have not been checked against the documents.
 
 ## What the model has today
 
@@ -41,9 +42,9 @@ the documents.
   | `Open` record, keyed by `FileId` | `smb2_state.qnt` | where a per-handle cursor would live |
   | `ents: Name -> Ino` on a directory inode | `quint/nfs/nfs4_fs.qnt` (the fs core smb2 imports) | the set of names to return |
   | `resolveFid` | `smb2_ops.qnt` | turning a `FidSel` into a handle |
-  | `recSize`, `fitCount`, `align4` | `quint/smb2/smb2_notify.qnt` | CHANGE_NOTIFY computes record sizes in bytes and decides how many fit a buffer. Same problem, same arithmetic. |
+  | `recSize`, `fitCount`, `align4` | `quint/smb2/smb2_notify.qnt` | CHANGE_NOTIFY computes record sizes in bytes and decides how many fit a buffer. The same kind of problem, but **not reusable as is**: `recSize` is in effect a constant (`align4(12 + 2 * 1)`) that relies on every generated name being one character, and directory entries are 8-byte aligned (`BlockAlign(ByteCount, 8)` in MS-FSA §2.1.5.6.3) with a fixed part that differs per information class. |
   | `CNotify`'s `obl` (output buffer length in bytes) | `smb2_ops.qnt` | the convention for a buffer-size field |
-  | the `stepDir` flavour and `harness/samba/configs/dir.json` | `smb2.qnt` | the natural home for a generator action |
+  | `smbOpenDir`, in the notify flavours (`stepNotify`, `stepNotifyNs`) | `smb2.qnt` | the handle on ROOT, which is the one populated directory. `stepDir` looks like the natural home and is not: its directory handles come from `smbMkdir` and `smbMkdirExcl`, which create subdirectories of ROOT, and nothing is ever created inside those (the Samba harness refuses a create outside the flat share root). An action there would only ever enumerate empty directories. |
 
 - **A sibling gap in nfs4.** `opReaddir` in `quint/nfs/nfs4_ops.qnt` is
   "single-shot with a large maxcount ... cookie continuation is deferred."
@@ -91,9 +92,15 @@ Split it up, because one PR for all of this would be huge.
   | handle lacks list access | `ACCESS_DENIED` (which axis of `granted`?) |
   | otherwise | `SUCCESS` with the directory's names |
 
-- **`.` and `..`.** Windows returns both for a non-root directory. The model
-  must decide whether `names` includes them; the harness can strip them if
-  the model says so. Measure Samba at a share root and below it.
+- **`.` and `..`.** Both are returned for a directory that is not the volume
+  root, and neither for the root (MS-FSA §2.1.5.6.3). The model must decide
+  whether `names` includes them; the harness can strip them if the model
+  says so. Measure Samba at a share root and below it.
+- **An empty root.** Because the root has no `.` and `..`, the first call on
+  an empty root matches nothing and answers `NO_SUCH_FILE`. The model's ROOT
+  starts empty, so 7a meets this at once: the harness loop has to treat
+  `NO_SUCH_FILE` on the first call as "the empty set", and the model has to
+  say which it predicts.
 - **Information class.** Start with one. `FileNamesInformation` is the
   simplest; a Windows client mostly uses `FileIdBothDirectoryInformation`.
   With approach 1 the class only affects the harness's parser, so the model
@@ -101,19 +108,27 @@ Split it up, because one PR for all of this would be huge.
 
 ### 7b: the cursor, on directories with at most one match
 
-- **State.** A per-handle flag in `StateDB`: `scanDone: Set[FileId]`.
+- **State.** Two per-handle flags in `StateDB`: `queried: Set[FileId]`
+  (a first query has been made) and `scanDone: Set[FileId]`.
 - **Request.** `CQueryDir({ fid, pattern, restart, single, obl })`.
 - **Outcomes.**
 
   | Call | Condition | Status |
   |------|-----------|--------|
   | first, or with `restart` | one name matches | `SUCCESS`, that name |
-  | first, or with `restart` | nothing matches | `NO_SUCH_FILE` |
+  | first on this handle | nothing matches | `NO_SUCH_FILE` |
+  | with `restart`, on a handle that was already queried | nothing matches | `NO_MORE_FILES` |
   | later, without `restart` | always | `NO_MORE_FILES` |
   | any | `obl` too small for the fixed part of an entry | `INFO_LENGTH_MISMATCH` |
   | any | `obl` too small for the first entry's name | `BUFFER_OVERFLOW` |
 
-  The last two rows need exact entry sizes, as `recSize` does for notify.
+  `NO_SUCH_FILE` is for the first query on a handle only: MS-FSA's
+  `FirstQuery` is TRUE only while `Open.QueryPattern` is empty, and
+  RestartScan does not reset it. So the state is not just "scan done" but
+  also "this handle has been queried before".
+
+  The last two rows need exact entry sizes: 8-byte aligned, with the fixed
+  part of the chosen information class (see the note on `recSize` above).
 
 - CLOSE must clear the handle's entry.
 

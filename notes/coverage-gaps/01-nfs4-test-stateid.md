@@ -4,14 +4,19 @@ SPDX-License-Identifier: MIT
 -->
 # 1. NFSv4.1 TEST_STATEID
 
-**Model:** nfs4 · **Size:** small model, medium end to end · **Status:** scoping (first pick)
+**Model:** nfs4 · **Size:** small model, medium end to end · **Status:** done ([#66](https://github.com/chimera-nas/specs/pull/66), chimera [#1946](https://github.com/chimera-nas/chimera/pull/1946)); knfsd not replayed yet
+
+This doc describes the change as it was merged: specs `79114a3` (#66) and
+chimera #1946 (`60018cd4`, `3a2a05d1`, `02f81180`). Where this doc and the
+code disagree, the code is right.
 
 ## What it is
 
-TEST_STATEID (RFC 8881 §18.48, operation 55, verified) takes a list of
-stateids and returns one status code for each. A client uses it after the
-server signals that some state was revoked, to find out which of its
-stateids survived. It is REQUIRED in NFSv4.1 and does not exist in 4.0.
+TEST_STATEID ([RFC 8881](https://www.rfc-editor.org/rfc/rfc8881) §18.48,
+operation 55, verified) takes a list of stateids and returns one status code
+for each. A client uses it after the server signals that some state was
+revoked, to find out which of its stateids survived. It is REQUIRED in
+NFSv4.1 and does not exist in 4.0.
 
 What the RFC says, in the words that matter for a model (§18.48.3):
 
@@ -30,250 +35,221 @@ What the RFC says, in the words that matter for a model (§18.48.3):
 - The per-stateid codes are `NFS4ERR_OK`, `BAD_STATEID`, `OLD_STATEID`,
   `EXPIRED`, `ADMIN_REVOKED` and `DELEG_REVOKED`. Nothing else.
 
-The RFC says nothing about TEST_STATEID and lease renewal. An earlier version
-of this doc claimed it "must not renew the lease"; that was wrong. Lease
-renewal comes from SEQUENCE (§18.46.3), which every 4.1 compound starts with.
+The RFC says nothing about TEST_STATEID and lease renewal. Lease renewal
+comes from SEQUENCE (§18.46.3), which every 4.1 compound starts with.
 
-## What the model has today
+## Why it was a gap
 
-All in `quint/nfs/`:
+The model had no TEST_STATEID request, so no trace carried one and no
+server's implementation was ever replayed. chimera's server implements the
+operation (`src/server/nfs/nfs4_proc_test_stateid.c`), so it had server code
+that no generated trace reached.
 
-| Piece | Where | Use for TEST_STATEID |
-|-------|-------|----------------------|
-| `RFreeStateid(SidRef)`, `SFreeStateid` | `OpReq` / `OpRes` in `nfs4_ops.qnt` | The neighbour to copy. |
-| `opFreeStateid` | `nfs4_ops.qnt` | Shows the `a.minor == 0` arm (`E_OP_ILLEGAL`) and how an evaluator ends with `emit`. |
-| `dispatch` | `nfs4_ops.qnt` | Holds the `RFreeStateid(sr) => opFreeStateid(a, sr)` arm; the new arm goes beside it. |
-| `SidRef = { sid, kind, argSeq }` | `nfs4_ops.qnt` | A stateid as the model names it. `argSeq` is the seqid the client presents. |
-| `SidSel = SelAnon \| SelBypass \| SelRef(SidRef)` | `nfs4_ops.qnt` | Adds the two special stateids. Use this as the list element so exception 3 is testable. |
-| `checkSid(sdb, sid, kind, seq)` returning `SidOk \| SidOld \| SidBad` | `nfs4_state.qnt` | Already the "normal operation" check: unknown or freed is `SidBad`, stale seqid is `SidOld`, future seqid is `SidBad`, seqid 0 means "current". |
-| `sidLive`, `sidSeqOf` | `nfs4_state.qnt` | Used by `checkSid`. |
-| `freedSids`, `expiredSids` in `StateDB` | `nfs4_state.qnt` | Where dead stateids go. `purgeClient` and CLOSE fill `freedSids`; lease loss fills `expiredSids`. |
-| `a.seqClient` | `Acc` in `nfs4_ops.qnt` | The client the compound's SEQUENCE named. Needed for "the client for the current session". |
-| `lockFree`, `freeStateidOpen` | `nfs4.qnt` | Generator actions to copy. Both sit in `stepBody` and `stepStateBody`. |
-| `usableOpens`, `usableLocks`, `readyClients`, `withSess` | `nfs4.qnt` | Building blocks for the new generator action. |
+## What was built
 
-A comment on `delegIo` in `nfs4.qnt` already mentions "TEST_STATEID reports
-it valid", so the authors have the operation in mind.
+All model files are in `quint/nfs/`.
 
-In the harness, `harness/nfs/nfs4_client.py` has `OP_FREE_STATEID = 45` and
-`enc_free_stateid` but no `OP_TEST_STATEID`. FREE_STATEID's reply uses the
-shared `_dec_void` decoder; TEST_STATEID needs its own.
-
-**In chimera** (the server this corpus is mainly replayed against):
-
-- The server **implements** the operation:
-  `src/server/nfs/nfs4_proc_test_stateid.c`. So today chimera has server code
-  for TEST_STATEID that no generated trace exercises. That is the gap in one
-  sentence, and it means the first replay may well find a real difference.
-- The C replayer, `src/server/nfs/tests/quint/nfs4_mbt_replay.c`, has an
-  `RFreeStateid` arm and no `RTestStateid` one. chimera replays every trace
-  in the corpus and expects all of it to match, so once the generator emits
-  the new request, **chimera's suite fails until its replayer learns it.**
-  The model change and the replayer change have to be coordinated across the
-  two repos.
-
-## Design
-
-### Types
+### Types and evaluator (`nfs4_ops.qnt`)
 
 ```
 | RTestStateid(List[SidSel])                       // in OpReq
 | STestStateid({ st: int, codes: List[int] })      // in OpRes
 ```
 
-`kind` inside `SidRef` is a model convenience: it tells the evaluator which
-table to look in. The wire stateid carries no kind, which is why the RFC's
-"no type check" exception costs the model nothing.
+`SidSel` is `SelAnon | SelBypass | SelRef(SidRef)`, so the two special
+stateids can be in the list.
 
-### Evaluator
+`opTestStateid` answers `OP_ILLEGAL` at minor 0 and otherwise `OK` with one
+code per stateid from `testOne`. It calls no `fhGate`, returns `a.sdb`
+untouched, and the compound carries on after it.
 
-```
-pure def testOne(a: Acc, s: SidSel): int =
-    match s {
-        | SelAnon    => E_BAD_STATEID
-        | SelBypass  => E_BAD_STATEID
-        | SelRef(r)  =>
-            if (not(sidOwnedBy(a.sdb, r, a.seqClient))) E_BAD_STATEID
-            else match checkSid(a.sdb, r.sid, r.kind, r.argSeq) {
-                | SidOk  => OK
-                | SidOld => E_OLD_STATEID
-                | SidBad => E_BAD_STATEID
-            }
-    }
+`testOne` decides one stateid in this order:
 
-pure def opTestStateid(a: Acc, sids: List[SidSel]): Acc =
-    if (a.minor == 0) emit(a, STestStateid({ st: E_OP_ILLEGAL, codes: [] }))
-    else emit(a, STestStateid({ st: OK,
-                                codes: sids.foldl([], (acc, s) =>
-                                           acc.append(testOne(a, s))) }))
-```
+1. A special stateid is `BAD_STATEID`.
+2. A stateid that is not live in any table (`sidLiveAny`) is `BAD_STATEID`.
+   This comes first, so no record is looked up for a closed, freed or
+   never-issued stateid.
+3. A live stateid issued to a client other than the session's
+   (`sidClientOf` against `a.seqClient`) is `BAD_STATEID`. `resolveSel`
+   already applies the same rule to I/O (RFC 8881 §15.1.5.2); TEST_STATEID
+   reuses the idea, not the function, because `resolveSel` also checks the
+   current filehandle and the stateid's kind.
+4. Otherwise `checkSid` decides: `OK`, `OLD_STATEID` for a seqid behind the
+   current one, `BAD_STATEID` for one ahead of it.
 
-`sidOwnedBy` is new: it looks up the open, lock, delegation or layout record
-and compares its `client` field with `a.seqClient`. Check that an equivalent
-helper doesn't already exist before writing it.
-
-Three properties to keep:
-
-- **No `fhGate` call.** The op must work with no current filehandle.
-- **`a.sdb` is returned untouched.** The op never changes state.
-- **The compound continues** after a list full of bad stateids, because `st`
-  is `OK`.
+The kind a request labels a stateid with is ignored (`sidKindOf` finds the
+table the stateid really sits in), which is the RFC's "no check for the type
+of stateid object".
 
 ### Outcomes
 
-| Per-stateid code | When | Reachable in the model today? |
-|------------------|------|-------------------------------|
+| Per-stateid code | When | Predicted? |
+|------------------|------|------------|
 | `OK` | live stateid of this client, current or zero seqid | yes |
-| `BAD_STATEID` | freed (`freedSids`), never issued, future seqid, special stateid, or another client's | yes, five ways |
-| `OLD_STATEID` | live, but `argSeq` is behind the current seqid | yes, once the seqid has advanced (after OPEN_DOWNGRADE, or a second LOCK on the same lock stateid) |
-| `EXPIRED` | stateid in `expiredSids` | **probably not.** See open questions. |
-| `ADMIN_REVOKED`, `DELEG_REVOKED` | server revoked the state | **no.** The model has no revocation. `opFreeStateid`'s comment defers it to "the deferred restart scenarios". |
+| `BAD_STATEID` | special stateid; closed, freed or never issued; future seqid; another client's | yes |
+| `OLD_STATEID` | live, but the seqid is behind the current one | yes |
+| `EXPIRED` | lease expired | no: unreachable. `expiredSids` is filled only by `applyLeaseLost`, which only the `leaseLost` action reaches, and that is guarded by `MINOR == 0`; TEST_STATEID exists only from 4.1. |
+| `ADMIN_REVOKED`, `DELEG_REVOKED` | the server revoked the state | no: these need a server that remembers a stateid after invalidating it, and the model forgets the record at that point. |
 
-Operation-level: `OP_ILLEGAL` at `MINOR == 0`, otherwise `OK`.
+Operation-level: `OP_ILLEGAL` at minor 0, otherwise `OK`.
 
-So the first version covers three of the six codes. That is still the whole
-"which of my stateids are good" question for a healthy server, and it leaves
-a clear place to add the revoked codes when [gap 10](10-nfs4-reclaim.md)
-lands.
+The model does have one revocation, `revokeLayoutsOn` in `nfs4_state.qnt`: a
+SETATTR that sets the size revokes the outstanding layouts on the file and
+puts their stateids in `freedSids`. A server may answer `DELEG_REVOKED` for
+such a stateid (RFC 8881 §15.1.5.3 covers revoked layouts as well as
+delegations), where the model would say `BAD_STATEID`. The generator
+therefore never presents a stateid from `freedSids`; see below.
 
-### Generator
+### Generator (`nfs4.qnt`)
 
-A `testStateid` action in `nfs4.qnt`, added beside `lockFree` in `stepBody`
-and `stepStateBody`:
+`testStateid` sends `[SEQUENCE, TEST_STATEID]` with one to three stateids
+drawn from `tsPool`:
 
-- guard: `MINOR >= 1` and at least one ready client
-- pick a client `c`, then a list of one to three entries drawn from:
-  - one of `c`'s live opens or locks, with `argSeq: 0`
-  - the same with `argSeq` one behind (only when the current seqid is above 1)
-  - the same with `argSeq` one ahead
-  - a member of `sdb.freedSids`
-  - a live stateid that belongs to a different client
-  - `SelAnon` or `SelBypass`
-- send `withSess(c, [ RTestStateid(list) ])`. No `RPutfh`.
+- the two special stateids;
+- every stateid in `tsLiveSids` (usable opens, locks, delegations that are
+  not under recall, and usable layouts), each under the four seqid choices
+  of `tsSel`: zero, the current one, the one before it and the one after
+  it. A stateid still at seqid 1 has no earlier seqid, so its "one before"
+  falls back to zero. A layout stateid is only presented with its current
+  seqid, and the `stepStateid` flavour draws no LAYOUTGET, so its walks
+  hold no layout stateid to present.
 
-A fixed list length of three keeps the state space small and still shows
-that codes come back in request order.
+The asking client is drawn independently of the stateids, which is how
+"another client's stateid" is reached.
 
-For a `MINOR == 0` instance, add a separate small action (or relax the guard)
-so the `OP_ILLEGAL` arm is reached.
+Not drawn by the walk, on purpose:
 
-### Self-tests
+- anything in `freedSids` (see the revoked-layout note above);
+- a delegation under recall: the server revokes it at the recall deadline,
+  after which the answer is `DELEG_REVOKED`, and the model does not track
+  that deadline.
 
-In `nfs4Test42` (`quint/nfs/nfs4Test.qnt`), next to the FREE_STATEID test:
+`testStateid` is drawn only by a flavour of its own, `stepStateid`
+(`stepStateBody` twice, `testStateid` once). The first version added the
+action to `stepBody` and `stepStateBody`, and that re-rolled every walk of
+those two flavours in every cell: adding an arm to an `any { }` list changes
+which arm each random draw lands on. With its own flavour, the corpus from
+`harness/nfs/configs` is the one `main` generated before, plus the new
+traces. One more difference: enabling the ganesha deviation (below) adds
+its id to the `caps` of every ganesha 4.2 trace.
 
-1. live open stateid gives `[OK]`
-2. the same stateid after CLOSE gives `[BAD_STATEID]`
-3. a stale seqid gives `[OLD_STATEID]`
-4. a future seqid gives `[BAD_STATEID]`
-5. another client's live stateid gives `[BAD_STATEID]`
-6. `SelAnon` and `SelBypass` give `[BAD_STATEID, BAD_STATEID]`
-7. a mixed list returns codes in request order
-8. no current filehandle: the compound is `[SEQUENCE, TEST_STATEID]` and
-   succeeds
-9. `sdb` is equal before and after
-10. an op placed after TEST_STATEID in the same compound still runs
+No config in this repo has a `stepStateid` batch; the self-test
+`randomStateidWalkTest` runs the flavour here. chimera's `nfs4_memfs41` and
+`nfs4_memfs42` configs replay it (8 walks of 80 steps each).
 
-In `nfs4Test40`: one test that the op answers `OP_ILLEGAL`.
+`testStateidRegression` is a fixed trace (4.1+ cells): an open stateid is
+opened and upgraded, tested by its owner under all four seqid choices
+together with both special stateids, tested by a second client under the
+same four choices, closed, and tested again. It exists because a cell
+without a `stepStateid` batch draws no TEST_STATEID at all, and because the
+walk never presents a closed stateid. It is in the knfsd 4.1/4.2 and
+ganesha 4.2 configs here, and in chimera's 4.1 and 4.2 configs.
 
-### Coverage
+### Self-tests (`nfs4Test.qnt`)
 
-`classify_compound4` in `quint/nfs/coverage.py` builds a bucket from each
-reply's `st` field: `v4:<ReplyTag>:<status>`. For TEST_STATEID that gives
-only `v4:STestStateid:OK` and `v4:STestStateid:OP_ILLEGAL`. The per-stateid
-codes would be invisible.
+In `nfs4Test42`: `testStateidSeqidTest` (the seqid window, with no
+filehandle in the compound), `testStateidKindIgnoredTest`,
+`testStateidSpecialTest` (also the empty list), `testStateidReadOnlyTest`
+(state unchanged, and the compound carries on), `testStateidClosedTest`,
+`testStateidOtherClientTest`, `testStateidFreedLockTest`,
+`testStateidLiveKindsTest` (one live open, lock, delegation and layout
+stateid each, so every arm of `sidKindOf` and `sidClientOf` runs) and
+`randomStateidWalkTest` (80 steps of `stepStateid` under the invariant). In
+`nfs4Test40`: `testStateidMinorGateTest` (`OP_ILLEGAL`).
 
-Add an interaction bucket per code, following the existing `v4:x:` pattern
-in the same function:
+### Coverage (`coverage.py`)
 
-```
-v4:x:test-stateid-OK
-v4:x:test-stateid-BAD_STATEID
-v4:x:test-stateid-OLD_STATEID
-```
+`classify_compound4` builds a bucket from each reply's `st`, which for this
+operation only ever says `v4:STestStateid:OK`. So it also names each
+per-stateid status: `v4:x:test-stateid-OK`, `-BAD_STATEID` and
+`-OLD_STATEID`. Those three and `v4:STestStateid:OK` are in
+`nfs4_coverage_baseline.txt`.
 
-Then add those lines, and the two `STestStateid` ones, to
-`quint/nfs/nfs4_coverage_baseline.txt`. Confirm the generator produces them
-with [`measure-nfs4.sh chimera`](measure-nfs4.sh), which uses chimera's real
-configs against this branch: they should show up in `new.txt` before the
-baseline edit and disappear from it after. If they show up in `run` mode
-only, chimera's configs don't draw the flavour the action was added to.
+The buckets name the status, not its cause. `BAD_STATEID` is predicted for
+five causes (a special stateid, a seqid past the current one, a closed or a
+freed stateid, another client's), and one special stateid keeps the bucket
+alive, so the baseline would not notice a corpus that stopped presenting
+another client's stateid. `testStateidRegression` holds that case; the
+comment in `coverage.py` says so.
 
-### Harness
+### Harness (`harness/nfs/`)
 
-In `harness/nfs/nfs4_client.py`:
+`nfs4_client.py`: `OP_TEST_STATEID = 55`, `enc_test_stateid` and
+`_dec_test_stateid`. `nfs4_replay.py`: an `RTestStateid` arm that resolves
+each selector as any other stateid argument, and an `STestStateid` check
+that compares the code array entry for entry. Unit tests in
+`test_nfs4_replay.py`.
 
-- `OP_TEST_STATEID = 55`
-- `enc_test_stateid(sids)`: the op header, a count, then `pack_stateid` for
-  each (the XDR is `stateid4 ts_stateids<>`)
-- `_dec_test_stateid(u, st)`: when `st` is `OK`, a count followed by that
-  many `nfsstat4` values; register it in the decoder table beside
-  `OP_FREE_STATEID: _dec_void`
+The Python replayer sends a model seqid of zero on a real stateid as the
+server's current seqid (`wire_seq` in `nfs4_replay.py`), as it does for
+every other operation. So against knfsd and ganesha the "zero" and
+"current" choices are the same request, and a literal zero seqid (RFC 8881
+§8.2.2) is not put to them. chimera's C replayer sends the model's seqid as
+it stands (`resolve_sel` in `nfs4_mbt_replay.c`), so chimera does get a
+literal zero.
 
-In `harness/nfs/nfs4_replay.py`:
+### chimera
 
-- an `RTestStateid` arm beside the `RFreeStateid` one. `sid_of` already
-  returns a stateid that names nothing for a sid the server never issued,
-  which is what the "never issued" and "freed" cases need.
-- the special stateids: find how the READ and WRITE arms turn `SelAnon` and
-  `SelBypass` into wire stateids and reuse it
-- a reply check that compares the `codes` list element by element
+chimera #1946 carries the other half:
 
-Add a case to `harness/nfs/test_nfs4_replay.py`, which runs without a server.
+- **Server.** `nfs_state_table_test` in `src/server/nfs/nfs4_state.c`
+  (with `state_table_test_locked`) judges the owner and the seqid under the
+  shard lock and takes no reference. `nfs4_proc_test_stateid.c` calls it.
+  Unit test: `test_test_stateid` in `tests/test_open_state_lookup.c`.
+- **Replayer.** An `RTestStateid` arm in `tests/quint/nfs4_mbt_replay.c`.
+- **Configs.** `testStateidRegression` and a `stepStateid` batch in
+  `nfs4_memfs41.json` and `nfs4_memfs42.json`.
+- **Submodule.** The `ext/specs` bump to `79114a3` in the same PR. The four
+  new baseline lines turn chimera's `coverage_nfs4` red on any bump that
+  arrives without the replayer arm and the configs, so the two cannot land
+  apart.
 
-In chimera's `nfs4_mbt_replay.c`: an `RTestStateid` arm beside the
-`RFreeStateid` one (it sets `a->argop` and fills the args with `set_stateid`),
-and a result case beside `case OP_FREE_STATEID:` that compares the returned
-status array with the trace's `codes`. Read
-`nfs4_proc_test_stateid.c` first to see what chimera answers for each case in
-the outcome table; any difference from the RFC is a finding to report, not
-something to copy into the model.
+## What replaying it found
 
-## Suggested order of work
+- **NFS-Ganesha V6.5** answers `OK` when one client tests another client's
+  live stateid at its current seqid, where §18.48.3 judges stateids for the
+  client of the current session. Recorded as the deviation
+  `G4-test-stateid-any-client`: declared in
+  `quint/nfs4/corpus.schema.json`, a branch in `testOne` guarded by
+  `hasDev`, and enabled in `ganesha_nfs4_42.json`. With it on, the model
+  skips the ownership check and lets the seqid decide, so the second client
+  of `testStateidRegression` is predicted `OK`, `OK`, `OLD_STATEID`,
+  `BAD_STATEID`, and ganesha's replay in #66's CI matched all four. A seqid
+  past the current one is `BAD_STATEID` with or without the deviation, so
+  `tsForeign` does not count it as a hit. Everything else in the fixed
+  trace matches on ganesha, the closed stateid included.
+- **chimera** compared neither the seqid nor the owner, so it answered `OK`
+  for an old or future seqid and for another client's stateid. Replaying the
+  new traces against the unchanged server gave 12 mismatches. Fixed in
+  #1946 (see "chimera" above). Before it was opened, a build and the quick
+  tier ran on a Linux VM (383 of 383 passed). chimera's extended tier was
+  not run by hand; upstream's scheduled Extended workflow ran it on a
+  `main` that contains the change, and every NFS shard was green.
+- **knfsd** has not answered these traces yet. In CI every trace of the
+  knfsd 4.1 and 4.2 cells was skipped at the first EXCHANGE_ID, because
+  the kernel server sets `EXCHGID4_FLAG_USE_PNFS_MDS` whenever it is built
+  with pNFS support and the cells state pNFS as unsupported. That is not
+  specific to this change. Specs
+  [#69](https://github.com/chimera-nas/specs/pull/69) (open) adds a
+  tolerance for a server that advertises the pNFS MDS role but has no
+  layouts to hand out, so the knfsd 4.1 and 4.2 cells replay for the first
+  time. Their first replays found mostly harness bugs, not knfsd ones. The
+  worst was that `nfs4_replay.py` read `EXCHGID4_FLAG_CONFIRMED_R` from the
+  wrong bit (`0x40000000`, where RFC 8881 says `0x80000000`). That bug had
+  also produced a false ganesha deviation, `G4-exchange-id-no-confirmed-r`,
+  which #69 removes. As of 2026-12-21 the knfsd job on #69 still fails;
+  ganesha passes.
 
-1. Types, `opTestStateid`, the `dispatch` arm. Run `quint typecheck`.
-2. Self-tests 1 to 10. Run `quint test --main nfs4Test42`.
-3. The generator action. Run `quint run --main nfs4Memfs41 --invariant inv`
-   and check a trace contains the op.
-4. `coverage.py` buckets, then `measure-nfs4.sh`, then the baseline.
-5. Harness encoder, decoder, replay arm and unit test.
-6. The chimera replayer arm, on a chimera branch whose `ext/specs` points at
-   the specs branch.
-7. Ask the maintainers how they want the two PRs ordered. Recent specs PRs
-   touch only this repo, so there is a convention to learn.
+## Still open
 
-Steps 1 to 5 need only this laptop.
-
-## Open questions
-
-- **`EXPIRED`.** Lease loss moves a client's stateids to `expiredSids` and
-  leaves a tombstone in `lostClients`. TEST_STATEID only exists at 4.1+ and
-  judges stateids against "the client for the current session". Can a client
-  that lost its lease still send a compound on a session the model accepts?
-  If not, `EXPIRED` is unreachable and the first version should leave it out.
-  Read `leaseLostOf` in `nfs4.qnt` and the comment above `expiredSids` in
-  `nfs4_state.qnt` to settle this.
-- **Another client's stateid.** The RFC wording points to `BAD_STATEID`.
-  Do knfsd and ganesha agree? If one answers differently, that is a deviation
-  to record, not a model change.
-- **Empty list.** The XDR allows zero stateids. Worth one test; probably not
-  worth generating.
-- **Live replay.** The done-when below needs a Linux machine. Ask in the PR
-  whether maintainer CI covers it.
-
-## Done when
-
-- `quint test` passes for `nfs4Test42` and `nfs4Test40` with the new tests.
-- `quint run` on a 4.1 instance reaches TEST_STATEID with no invariant
-  violation.
-- `measure-nfs4.sh chimera` shows the three `v4:x:test-stateid-*` buckets.
-- `harness/nfs/test_nfs4_replay.py` passes with the new case.
-- The harness replays a TEST_STATEID trace against knfsd or ganesha (Linux
-  or CI).
-- chimera's replayer handles the new request and its nfs4 MBT suite passes,
-  or each difference is reported.
+- A knfsd result, through #69.
+- A literal zero seqid to knfsd and ganesha (only chimera gets one).
+- `EXPIRED`, `ADMIN_REVOKED` and `DELEG_REVOKED` stay unpredicted until the
+  model keeps a record of a stateid it has invalidated.
 
 ## References
 
-- RFC 8881 §18.48 TEST_STATEID; §18.38 FREE_STATEID; §8.2.2 and §8.2.4
-  (stateid structure and validation); §18.46.3 (SEQUENCE and the lease).
-  Local copy: `notes/rfc/rfc8881.txt`.
+- [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881) §18.48 TEST_STATEID;
+  §18.38 FREE_STATEID; §8.2.2 and §8.2.4 (stateid structure and validation);
+  §15.1.5.2 and §15.1.5.3 (BAD_STATEID, DELEG_REVOKED); §18.46.3 (SEQUENCE
+  and the lease).
