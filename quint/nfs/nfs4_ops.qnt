@@ -307,6 +307,8 @@ module nfs4ops {
     type OpReq =
         | RPutrootfh
         | RPutfh(Ino)
+        // PUTFH of bytes no server issued as a filehandle.
+        | RPutfhBad
         | RGetfh
         | RSavefh
         | RRestorefh
@@ -340,6 +342,7 @@ module nfs4ops {
         | RDestroyClientid(ClientId)
         | RReclaimComplete
         | RFreeStateid(SidRef)
+        | RTestStateid(List[SidSel])
         | ROpen({ client: ClientId, owner: int, oseq: int, claim: OpenClaim,
                   how: OpenHow, access: int, deny: int })
         | ROpenConfirm({ sid: Sid, oseq: int })
@@ -396,13 +399,13 @@ module nfs4ops {
 
     type OpRes =
         | SPutrootfh({ st: int })
-        | SPutfh({ st: int })
+        | SPutfh({ st: int, stAccept: Set[int] })
         | SGetfh({ st: int, ino: Ino })
         | SSavefh({ st: int })
         | SGetattrWide({ st: int, stAccept: Set[int] })
         | SSecinfo({ st: int, stAccept: Set[int] })
         | SBindConnToSession({ st: int })
-        | SRestorefh({ st: int })
+        | SRestorefh({ st: int, stAccept: Set[int] })
         | SLookup({ st: int, child: Ino, stAccept: Set[int] })
         | SLookupp({ st: int, parent: Ino, stAccept: Set[int] })
         | SGetattr({ st: int, attrs: AttrSnap })
@@ -432,9 +435,13 @@ module nfs4ops {
         | SCreateSession({ st: int, sess: SessId })
         | SSequence({ st: int, replay: bool })
         | SDestroySession({ st: int })
-        | SDestroyClientid({ st: int })
+        | SDestroyClientid({ st: int, stAccept: Set[int] })
         | SReclaimComplete({ st: int })
         | SFreeStateid({ st: int })
+        // codes: one status per stateid tested, in request order (the
+        // tsr_status_codes array).  `st` is the status of the operation
+        // itself, which a bad stateid does not change.
+        | STestStateid({ st: int, codes: List[int] })
         // recalls: delegation sids for which the harness must observe a
         // CB_RECALL before this op can eventually succeed (the op itself
         // returns NFS4ERR_DELAY under the conflictDelays profile).
@@ -567,6 +574,7 @@ module nfs4ops {
             | SDestroyClientid(x) => x.st
             | SReclaimComplete(x) => x.st
             | SFreeStateid(x) => x.st
+            | STestStateid(x) => x.st
             | SOpen(x) => x.st
             | SOpenConfirm(x) => x.st
             | SOpenDowngrade(x) => x.st
@@ -670,8 +678,14 @@ module nfs4ops {
         }
 
     // Shared filehandle gate: NOFILEHANDLE when unset (RFC 7530 13.1.2.5),
-    // STALE when the object has been removed (RFC 7530 13.1.2.7; checked
-    // at the op that uses the handle -- PUTFH may defer, R-CORE-102).
+    // STALE when the object has been removed (RFC 7530 13.1.2.7).  This is
+    // the check at the op that uses the handle.  The model predicts that a
+    // PUTFH of a stale handle succeeds and leaves the refusal to here;
+    // PUTFH's stAccept lists the refusal at PUTFH (R-CORE-102).  The model
+    // also refuses here a handle whose object is removed later in the same
+    // compound, though a server that holds the object referenced may still
+    // serve it (see putfhStale).  A bad handle never gets here: PUTFH
+    // refuses it (opPutfhBad).
     // Returns OK when the cfh is usable.
     pure def fhGate(a: Acc): int =
         if (a.cfh == -1) E_NOFILEHANDLE
@@ -841,6 +855,39 @@ module nfs4ops {
     pure def pinnedInos(sdb: StateDB): Set[Ino] =
         sdb.opens.keys().map(s => sdb.opens.get(s).file)
             .union(sdb.delegs.keys().map(s => sdb.delegs.get(s).file))
+
+    // A layout on a file that has lost its last link, or has been reaped, is
+    // UNCERTAIN.  RFC 8881 12.5.5: a REMOVE SHOULD cause the metadata server
+    // to recall the file's layouts, and since the REMOVE may itself be delayed
+    // until the last close, so may the recall.  Nothing on that path is a
+    // MUST, so a conformant server may recall at the REMOVE, at the last
+    // close, or never, and may keep or drop the layout meanwhile.  The model
+    // leaves layout state untouched at REMOVE, RENAME and reap, and derives
+    // the uncertainty from file state alone rather than tracking it: the
+    // generator presents nothing whose outcome depends on such a layout
+    // (usableLayouts, layoutgetOpens and destroyableClients in nfs4.qnt).
+    // Two replies widen their status for a trace that reaches one anyway:
+    // LAYOUTGET (opLayoutget) and DESTROY_CLIENTID (opDestroyClientid).
+    // LAYOUTRETURN and LAYOUTCOMMIT do not, and a LAYOUTGET grant is still
+    // compared stateid for stateid.
+    pure def layoutUncertain(fs: Fs, sdb: StateDB, s: Sid): bool = {
+        val f = sdb.layouts.get(s).file
+        not(fsLive(fs, f)) or fsGet(fs, f).nlink == 0
+    }
+
+    // The state as a server that dropped every uncertain layout would hold it.
+    pure def dropUncertainLayouts(fs: Fs, sdb: StateDB): StateDB = {
+        val gone = sdb.layouts.keys().filter(s => layoutUncertain(fs, sdb, s))
+        sdb.with("layouts", gone.fold(sdb.layouts, (m, s) => smapDrop(m, s)))
+    }
+
+    // DESTROY_CLIENTID on a client that is busy only because of uncertain
+    // layouts: a server that kept them answers NFS4ERR_CLIENTID_BUSY, one
+    // that dropped them does not, and both are conformant.
+    pure def destroyClientidUncertain(fs: Fs, sdb: StateDB,
+                                      cid: ClientId): bool =
+        clientBusy(sdb, cid) and
+        not(clientBusy(dropUncertainLayouts(fs, sdb), cid))
 
     // Reap an orphan once its last pin is gone (called after CLOSE /
     // DELEGRETURN).
@@ -1092,10 +1139,37 @@ module nfs4ops {
     pure def opPutrootfh(a: Acc): Acc =
         emit(a.with("cfh", ROOT), SPutrootfh({ st: OK }))
 
-    // The generator only presents live inos; a removed ino would surface
-    // STALE here or at first use (R-CORE-102 leaves the position open).
+    // A handle whose object has been removed: NFS4ERR_STALE is in the error
+    // lists of PUTFH, RESTOREFH and every operation that uses the current
+    // filehandle (RFC 7530 13.2 / RFC 8881 15.2), so a server may refuse it
+    // where it is presented or where it is first used (R-CORE-102).  The
+    // pseudo-filesystem node is always there.
+    pure def fhStale(a: Acc, i: Ino): bool =
+        i != PSEUDO_INO and i != -1 and not(fsLive(a.fs, i))
+
+    // PUTFH (RFC 7530 16.20 / RFC 8881 18.19).  A stale handle is accepted
+    // and refused at its first use (fhGate), with NFS4ERR_STALE here in the
+    // accept set: a server that refuses at PUTFH ends the compound one
+    // operation earlier, and both replayers then stop comparing the
+    // compound's length and status, which follow from that one answer.
     pure def opPutfh(a: Acc, i: Ino): Acc =
-        emit(a.with("cfh", i), SPutfh({ st: OK }))
+        emit(a.with("cfh", i),
+             SPutfh({ st: OK,
+                      stAccept: if (fhStale(a, i)) Set(OK, E_STALE)
+                                else Set(OK) }))
+
+    // PUTFH of something that is not a filehandle: NFS4ERR_BADHANDLE, "the
+    // current filehandle failed internal consistency checks" (RFC 7530
+    // 13.1.2.1 / RFC 8881 15.1.2.1), at every minor version.  The compound
+    // ends here and the current filehandle is left as it was.  From 4.1 it
+    // is PUTFH's error alone among the operations (RFC 8881 15.2).  RFC 7530
+    // 13.2 lists it for nearly every 4.0 operation that uses the current
+    // filehandle, but 13.1.2.1 goes on: "Once accepted as valid (by PUTFH),
+    // no subsequent status change can cause the filehandle to generate this
+    // error."  So a 4.0 PUTFH that answers NFS4_OK has accepted the handle,
+    // and the refusal belongs at PUTFH there too.
+    pure def opPutfhBad(a: Acc): Acc =
+        emit(a, SPutfh({ st: E_BADHANDLE, stAccept: Set(E_BADHANDLE) }))
 
     pure def opGetfh(a: Acc): Acc = {
         val g = fhGate(a)
@@ -1109,10 +1183,24 @@ module nfs4ops {
         else emit(a.with("sfh", a.cfh), SSavefh({ st: OK }))
     }
 
-    // RESTOREFH: sfh copied to cfh, sfh survives (RFC 7530 16.29.4).
+    // RESTOREFH: sfh copied to cfh, sfh survives (RFC 7530 16.29.4).  A
+    // saved handle whose object was removed since the SAVEFH may be refused
+    // here or at its first use, as at PUTFH (opPutfh).  With no saved handle
+    // 4.0 answers NFS4ERR_RESTOREFH (RFC 7530 16.29.4).  From 4.1 that error
+    // "has been superseded by NFS4ERR_NOFILEHANDLE" (RFC 8881 15.1.16.4), the
+    // error 18.27.3 names and the only one 15.2 lists for RESTOREFH; the
+    // older code is still accepted there, as servers that share their 4.0
+    // path may keep it.
     pure def opRestorefh(a: Acc): Acc =
-        if (a.sfh == -1) emit(a, SRestorefh({ st: E_RESTOREFH }))
-        else emit(a.with("cfh", a.sfh), SRestorefh({ st: OK }))
+        if (a.sfh == -1)
+            emit(a, SRestorefh({ st: E_RESTOREFH,
+                                 stAccept: if (a.minor == 0) Set(E_RESTOREFH)
+                                           else Set(E_RESTOREFH, E_NOFILEHANDLE) }))
+        else
+            emit(a.with("cfh", a.sfh),
+                 SRestorefh({ st: OK,
+                              stAccept: if (fhStale(a, a.sfh)) Set(OK, E_STALE)
+                                        else Set(OK) }))
 
     // LOOKUP (RFC 7530 16.13 / RFC 8881 18.13): single component; cfh a
     // symlink -> NFS4ERR_SYMLINK, other non-directory -> NFS4ERR_NOTDIR.
@@ -1472,8 +1560,8 @@ module nfs4ops {
     // REMOVE (RFC 7530 16.26 / RFC 8881 18.25): untyped; non-empty
     // directory -> NFS4ERR_NOTEMPTY.  Removal of an open file is
     // permitted (NFS4ERR_FILE_OPEN is a server MAY, R-CORE-71); the
-    // object is orphaned while opens/delegations/layouts pin it and
-    // reaped at the last CLOSE.
+    // object is orphaned while opens or delegations pin it (layouts do
+    // not, see pinnedInos) and reaped at the last CLOSE.
     pure def opRemove(a: Acc, n: Name): Acc = {
         val g = fhGate(a)
         val ns = nameStatus(n)
@@ -1498,6 +1586,15 @@ module nfs4ops {
                                                 doRecallDeleg(acc, s))),
                      SRemove({ st: E_DELAY, cinfo: { before: 0, after: 0, opaque: false } , stAccept: Set(E_DELAY) }))
             } else {
+                // Layout state is left exactly as it was, last link or not.
+                // RFC 8881 12.5.5 says a REMOVE SHOULD cause the server to
+                // recall the file's layouts, and that the recall may wait for
+                // the last close; nothing on that path is a MUST.  A server
+                // may recall here, at the last close, or not at all, so the
+                // model commits to none of them: the layouts on a file with
+                // no links left are uncertain (layoutUncertain), and the
+                // generator presents no operation whose outcome depends on
+                // them.
                 val o = fsRemove(a.fs, a.cfh, n, pinnedInos(a.sdb))
                 emit(devCinfoHit(a.with("fs", o.fs2)),
                      SRemove({ st: fsStatus(o.st),
@@ -1547,6 +1644,9 @@ module nfs4ops {
             } else {
                 val o = fsRename(a.fs, a.sfh, ar.oldname, a.cfh, ar.newname,
                                  pinnedInos(a.sdb))
+                // Replacing the last link of a file leaves its layouts as
+                // they were, exactly as REMOVE of that link does (see
+                // opRemove): they become uncertain, not revoked.
                 emit(devCinfoHit(a.with("fs", o.fs2)),
                      SRename({ st: fsStatus(o.st),
                                cinfoS: devCinfo(a, o.cinfoS),
@@ -1624,10 +1724,12 @@ module nfs4ops {
                             val fs1 = fsResize(a.fs, a.cfh, ar.sizeBlocks)
                             val fs2 = if (ar.mode >= 0) fsChmod(fs1, a.cfh, ar.mode)
                                       else fs1
-                            // A size change recalls every layout on the file
-                            // (see revokeLayoutsOn).  A layout is a pin, so
-                            // losing the last one can be what finally reaps an
-                            // unlinked-but-pinned file.
+                            // A size change recalls every layout on the file (see
+                            // revokeLayoutsOn).  A layout is not a pin (see
+                            // pinnedInos), so the revoke is never what reaps
+                            // the file: maybeReap sees the same pins before
+                            // and after, and acts only on an orphan that had
+                            // already lost its last pin.
                             val sdbR = revokeLayoutsOn(a.sdb, a.cfh)
                             emit(a.with("fs", maybeReap(fs2, sdbR, a.cfh))
                                   .with("sdb", sdbR),
@@ -1643,10 +1745,12 @@ module nfs4ops {
                             val fs1 = fsResize(a.fs, a.cfh, ar.sizeBlocks)
                             val fs2 = if (ar.mode >= 0) fsChmod(fs1, a.cfh, ar.mode)
                                       else fs1
-                            // A size change recalls every layout on the file
-                            // (see revokeLayoutsOn).  A layout is a pin, so
-                            // losing the last one can be what finally reaps an
-                            // unlinked-but-pinned file.
+                            // A size change recalls every layout on the file (see
+                            // revokeLayoutsOn).  A layout is not a pin (see
+                            // pinnedInos), so the revoke is never what reaps
+                            // the file: maybeReap sees the same pins before
+                            // and after, and acts only on an orphan that had
+                            // already lost its last pin.
                             val sdbR = revokeLayoutsOn(a.sdb, a.cfh)
                             emit(a.with("fs", maybeReap(fs2, sdbR, a.cfh))
                                   .with("sdb", sdbR),
@@ -1659,10 +1763,12 @@ module nfs4ops {
                             val fs1 = fsResize(a.fs, a.cfh, ar.sizeBlocks)
                             val fs2 = if (ar.mode >= 0) fsChmod(fs1, a.cfh, ar.mode)
                                       else fs1
-                            // A size change recalls every layout on the file
-                            // (see revokeLayoutsOn).  A layout is a pin, so
-                            // losing the last one can be what finally reaps an
-                            // unlinked-but-pinned file.
+                            // A size change recalls every layout on the file (see
+                            // revokeLayoutsOn).  A layout is not a pin (see
+                            // pinnedInos), so the revoke is never what reaps
+                            // the file: maybeReap sees the same pins before
+                            // and after, and acts only on an orphan that had
+                            // already lost its last pin.
                             val sdbR = revokeLayoutsOn(a.sdb, a.cfh)
                             emit(a.with("fs", maybeReap(fs2, sdbR, a.cfh))
                                   .with("sdb", sdbR),
@@ -1945,8 +2051,20 @@ module nfs4ops {
         else emit(a, SDestroySession({ st: E_BADSESSION }))
         }
 
-    pure def opDestroyClientid(a: Acc, cid: ClientId): Acc =
-        if (a.minor == 0) emit(a, SDestroyClientid({ st: E_OP_ILLEGAL }))
+    pure def opDestroyClientid(a: Acc, cid: ClientId): Acc = {
+        val badShape = if (a.seqDone) a.idx != a.nOps - 1 else a.nOps > 1
+        // A client busy only through uncertain layouts (layoutUncertain) is
+        // busy at a server that kept them and not at one that dropped them,
+        // and both are conformant, so the busy reply also accepts what the
+        // second server answers.  The generator does not issue this case
+        // (destroyClientid); this keeps a self-test or a hand-written trace
+        // that does reach it from pinning one policy.
+        val busyAccept =
+            if (destroyClientidUncertain(a.fs, a.sdb, cid))
+                Set(E_CLIENTID_BUSY, if (badShape) E_NOT_ONLY_OP else OK)
+            else Set(E_CLIENTID_BUSY)
+        if (a.minor == 0) emit(a, SDestroyClientid({ st: E_OP_ILLEGAL,
+                                                     stAccept: Set(E_OP_ILLEGAL) }))
         // G4-destroy-clientid-busy-first: RFC 8881 18.50.3 states both the
         // sole/final-operation rule and the "no sessions or state remain"
         // precondition and orders NEITHER against the other.  chimera checks
@@ -1956,20 +2074,24 @@ module nfs4ops {
         else if (hasDev(a.caps, "G4-destroy-clientid-busy-first") and
                  a.sdb.clients.keys().contains(cid) and clientBusy(a.sdb, cid))
             emit(hitDev(a, "G4-destroy-clientid-busy-first"),
-                 SDestroyClientid({ st: E_CLIENTID_BUSY }))
-        else if (if (a.seqDone) a.idx != a.nOps - 1 else a.nOps > 1)
+                 SDestroyClientid({ st: E_CLIENTID_BUSY, stAccept: busyAccept }))
+        else if (badShape)
             // RFC 8881 18.50.3: preceded by a SEQUENCE, DESTROY_CLIENTID
             // must be the *final* operation of the compound; with no
             // SEQUENCE it must be the only one.  chimera implements both
             // arms (nfs4_proc_destroy_clientid.c).
-            emit(a, SDestroyClientid({ st: E_NOT_ONLY_OP }))
+            emit(a, SDestroyClientid({ st: E_NOT_ONLY_OP,
+                                       stAccept: Set(E_NOT_ONLY_OP) }))
         else if (not(a.sdb.clients.keys().contains(cid)))
-            emit(a, SDestroyClientid({ st: E_STALE_CLIENTID }))
+            emit(a, SDestroyClientid({ st: E_STALE_CLIENTID,
+                                       stAccept: Set(E_STALE_CLIENTID) }))
         else if (clientBusy(a.sdb, cid))
-            emit(a, SDestroyClientid({ st: E_CLIENTID_BUSY }))
+            emit(a, SDestroyClientid({ st: E_CLIENTID_BUSY,
+                                       stAccept: busyAccept }))
         else
             emit(a.with("sdb", purgeClient(a.sdb, cid)),
-                 SDestroyClientid({ st: OK }))
+                 SDestroyClientid({ st: OK, stAccept: Set(OK) }))
+    }
 
     // RECLAIM_COMPLETE (RFC 8881 18.51, rca_one_fs = false): once per
     // client; a repeat is NFS4ERR_COMPLETE_ALREADY.
@@ -2012,6 +2134,118 @@ module nfs4ops {
                 .with("locks", smapDrop(a.sdb.locks, r.sid))
                 .with("freedSids", a.sdb.freedSids.union(Set(r.sid)))
             emit(a.with("sdb", sdb2), SFreeStateid({ st: OK }))
+        }
+
+    // Whether a stateid is live in any table, and which one.  Stateids of
+    // every kind are numbered from one counter (nextSid), so a live one sits
+    // in exactly one table.  sidKindOf is only meaningful when sidLiveAny
+    // holds.
+    pure def sidLiveAny(sdb: StateDB, sid: Sid): bool =
+        sidLive(sdb, sid, KOpen) or sidLive(sdb, sid, KLock) or
+        sidLive(sdb, sid, KDeleg) or sidLive(sdb, sid, KLayout)
+
+    pure def sidKindOf(sdb: StateDB, sid: Sid): SidKind =
+        if (sidLive(sdb, sid, KOpen)) KOpen
+        else if (sidLive(sdb, sid, KLock)) KLock
+        else if (sidLive(sdb, sid, KDeleg)) KDeleg
+        else KLayout
+
+    // The client a live stateid was issued to.  Only meaningful when
+    // sidLive holds for (sid, kind).
+    pure def sidClientOf(sdb: StateDB, sid: Sid, kind: SidKind): ClientId =
+        match kind {
+            | KOpen => sdb.opens.get(sid).client
+            | KLock => sdb.locks.get(sid).client
+            | KDeleg => sdb.delegs.get(sid).client
+            | KLayout => sdb.layouts.get(sid).client
+        }
+
+    // The status TEST_STATEID reports for one stateid (RFC 8881 18.48.3).
+    // "All stateids are interpreted as being associated with the client for
+    // the current session", so one issued to another client designates no
+    // state here and is NFS4ERR_BAD_STATEID.  So are the special stateids:
+    // "Special stateids are always considered invalid (they result in the
+    // error code NFS4ERR_BAD_STATEID)."  A live stateid of this client whose
+    // seqid is behind the current one is NFS4ERR_OLD_STATEID.
+    //
+    // G4-test-stateid-any-client: NFS-Ganesha looks the stateid up without
+    // regard to the client asking and reports on another client's live
+    // stateid as it would on one of the session's own.  With the deviation on
+    // the ownership check is skipped and the seqid alone decides.  (What was
+    // measured, and what is assumed, is in the deviation's schema entry.)
+    //
+    // "There is no check for the type of stateid object": the kind the
+    // request labels the stateid with is ignored, and the table it really
+    // sits in decides.  (The harness sends the same wire stateid whatever the
+    // label says.)
+    //
+    // The remaining codes the RFC lists -- NFS4ERR_EXPIRED,
+    // NFS4ERR_ADMIN_REVOKED, NFS4ERR_DELEG_REVOKED -- are not predicted.
+    // When a stateid dies the model drops its record and keeps only the
+    // number (freedSids, expiredSids), which is enough to say it is dead
+    // but not, here, why.  expiredSids is written only by lease loss, a
+    // 4.0-only event, so no stateid TEST_STATEID can be asked about is ever
+    // in it; and revocation by the server is not modelled beyond
+    // revokeLayoutsOn, whose stateids go to freedSids like any freed one.
+    pure def testOne(a: Acc, s: SidSel): int =
+        match s {
+            | SelAnon => E_BAD_STATEID
+            | SelBypass => E_BAD_STATEID
+            | SelRef(r) =>
+                if (not(sidLiveAny(a.sdb, r.sid))) E_BAD_STATEID
+                else {
+                    val k = sidKindOf(a.sdb, r.sid)
+                    if (sidClientOf(a.sdb, r.sid, k) != a.seqClient and
+                        not(hasDev(a.caps, "G4-test-stateid-any-client")))
+                        E_BAD_STATEID
+                    else match checkSid(a.sdb, r.sid, k, r.argSeq) {
+                        | SidOk => OK
+                        | SidOld => E_OLD_STATEID
+                        | SidBad => E_BAD_STATEID
+                    }
+                }
+        }
+
+    // Whether G4-test-stateid-any-client changes the answer for this
+    // selector: a live stateid of a client other than the session's, at a
+    // seqid the seqid check does not itself call bad.  The strict answer is
+    // NFS4ERR_BAD_STATEID and the deviation's is NFS4_OK or
+    // NFS4ERR_OLD_STATEID.  Another client's stateid at a seqid past the
+    // current one is NFS4ERR_BAD_STATEID either way, so it is no hit:
+    // counting it would keep the deviation looking live to
+    // tools/devliveness.py through traces in which it predicted nothing
+    // different.
+    pure def tsForeign(a: Acc, s: SidSel): bool =
+        match s {
+            | SelRef(r) =>
+                sidLiveAny(a.sdb, r.sid) and {
+                    val k = sidKindOf(a.sdb, r.sid)
+                    sidClientOf(a.sdb, r.sid, k) != a.seqClient and
+                    checkSid(a.sdb, r.sid, k, r.argSeq) != SidBad
+                }
+            | _ => false
+        }
+
+    // TEST_STATEID (RFC 8881 18.48): report, for each stateid in the request,
+    // whether it is still valid for this client.  It reads the state tables
+    // and changes nothing; it uses no filehandle; and its own status stays
+    // NFS4_OK whatever the per-stateid codes are -- those travel in the
+    // result array.
+    pure def opTestStateid(a: Acc, sels: List[SidSel]): Acc =
+        if (a.minor == 0) emit(a, STestStateid({ st: E_OP_ILLEGAL, codes: [] }))
+        // No SEQUENCE, so no client to judge the stateids for.  evalCompound
+        // never gets here: a 4.1+ compound without a SEQUENCE is refused at
+        // its first op, or is a single session-exempt op.  The arm is the
+        // same guard opReclaimComplete has.
+        else if (a.seqClient == -1)
+            emit(a, STestStateid({ st: E_OP_NOT_IN_SESSION, codes: [] }))
+        else {
+            val dev = hasDev(a.caps, "G4-test-stateid-any-client") and
+                      sels.foldl(false, (hit, s) => hit or tsForeign(a, s))
+            emit(if (dev) hitDev(a, "G4-test-stateid-any-client") else a,
+                 STestStateid({ st: OK,
+                                codes: sels.foldl([], (acc, s) =>
+                                           acc.append(testOne(a, s))) }))
         }
 
     // ------------------------------------------------------------------
@@ -3030,6 +3264,30 @@ emit(a,
                                                               E_INVAL))))
             else {
                 val io = resolveSel(a, ar.sel)
+                // A LAYOUTGET on a file whose last link is gone has no single
+                // answer.  RFC 8881 12.5.5 lets a server recall the file's
+                // layouts at the REMOVE, at the last close, or not at all, so
+                // it may still grant a layout (OK), refuse while a recall is
+                // outstanding (NFS4ERR_RECALLCONFLICT) or refuse to hand out
+                // more (NFS4ERR_LAYOUTUNAVAILABLE, 18.43.3); and a server that
+                // already revoked the layout a client presents answers
+                // NFS4ERR_BAD_STATEID for that stateid.  The model predicts
+                // the grant and accepts the rest.  BAD_STATEID is accepted
+                // only for a layout stateid: a made-up or freed stateid of
+                // any other kind is refused by every server alike.  The
+                // generator never issues this (pnfsLayoutget), because the
+                // answers leave different layout state behind.
+                val unlinked = cfhNode(a).nlink == 0
+                val layoutSel = match ar.sel {
+                    | SelRef(r) => r.kind == KLayout
+                    | _ => false
+                }
+                val okAccept =
+                    if (not(unlinked)) Set(OK)
+                    else if (layoutSel)
+                        Set(OK, E_RECALLCONFLICT, E_LAYOUTUNAVAILABLE,
+                            E_BAD_STATEID)
+                    else Set(OK, E_RECALLCONFLICT, E_LAYOUTUNAVAILABLE)
                 match io {
                     | IoError(e) => emit(a, SLayoutget(nores.with("st", e).with("stAccept", Set(e))))
                     | IoAnon => emit(a, SLayoutget(nores.with("st", E_BAD_STATEID).with("stAccept", Set(E_BAD_STATEID))))
@@ -3050,7 +3308,7 @@ emit(a,
                         emit(a.with("sdb", r.sdb2),
                              SLayoutget({ st: OK, sid: r.sid, seq: r.seq,
                                           lo: ar.lo, hi: ar.hi,
-                                          stAccept: Set(OK) }))
+                                          stAccept: okAccept }))
                     }
                 }
             }
@@ -3732,6 +3990,7 @@ emit(a,
         match r {
             | RPutrootfh => opPutrootfh(a)
             | RPutfh(i) => opPutfh(a, i)
+            | RPutfhBad => opPutfhBad(a)
             | RGetfh => opGetfh(a)
             | RSavefh => opSavefh(a)
             | RRestorefh => opRestorefh(a)
@@ -3771,6 +4030,7 @@ emit(a,
             | RDestroyClientid(c) => opDestroyClientid(a, c)
             | RReclaimComplete => opReclaimComplete(a)
             | RFreeStateid(sr) => opFreeStateid(a, sr)
+            | RTestStateid(sels) => opTestStateid(a, sels)
             | ROpen(ar) => opOpen(a, ar)
             | ROpenConfirm(ar) => opOpenConfirm(a, ar)
             | ROpenDowngrade(ar) => opOpenDowngrade(a, ar)

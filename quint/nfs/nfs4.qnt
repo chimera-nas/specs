@@ -626,13 +626,49 @@ module nfs4 {
 
     // Layouts do not pin their file (see pinnedInos), so one can outlive the
     // inode it describes.  Such a layout is unusable for generation: reaching
-    // it means a PUTFH of a removed ino, and the model deliberately leaves the
-    // position of that STALE open -- PUTFH may report it or defer to the first
-    // use (R-CORE-102) -- so the generator must not present one.
+    // it means a PUTFH of a removed ino that a layout still names, and
+    // whether that filehandle is stale is the server's choice -- one that
+    // reaped the file at its last close refuses it, one that counts the
+    // layout as a reference to the file still serves it -- so the generator
+    // must not present one (staleInos leaves those inodes out too).  A layout
+    // on a file that is still open but has lost its last link is held back too:
+    // RFC 8881 12.5.5 lets a server recall it at the REMOVE, at the last close
+    // or never (layoutUncertain), and those choices leave different layout
+    // state behind.  Nothing is held back because some server gets it wrong.
     def usableLayouts: Set[Sid] =
         sdb.layouts.keys().filter(s =>
             clientUsable(sdb.layouts.get(s).client) and
-            fsLive(fs, sdb.layouts.get(s).file))
+            not(layoutUncertain(fs, sdb, s)))
+
+    // Inodes whose filehandle every server must refuse as stale: the object
+    // was removed and reaped (fs.removed; nextIno never hands a number out
+    // twice, so a removed ino stays removed), and no layout still names it.
+    // An unlinked file that is still open or delegated is not here at all --
+    // it is live until its last pin goes (pinnedInos) -- and one a layout
+    // names is left out because servers differ on it (usableLayouts).
+    def staleInos: Set[Ino] =
+        fs.removed.exclude(
+            sdb.layouts.keys().map(s => sdb.layouts.get(s).file))
+
+    // Opens a LAYOUTGET may be issued through: not one on a file with no
+    // links left, for the reason usableLayouts gives (see opLayoutget).
+    def layoutgetOpens: Set[Sid] =
+        usableOpens.filter(s => fsGet(fs, sdb.opens.get(s).file).nlink > 0)
+
+    // Inodes a LINK may take as its source.  Where pNFS is on, not one with no
+    // links left: a LINK back would make its uncertain layouts certain again
+    // (layoutUncertain reads the link count), and the generator must not
+    // present an op whose answer depends on one.  Without pNFS no layout
+    // exists, and every live inode stays a candidate.
+    def linkSources: Set[Ino] =
+        if (caps.pnfs) liveInos.filter(i => fs.inodes.get(i).nlink > 0)
+        else liveInos
+
+    // Clients DESTROY_CLIENTID may be issued for: not one that is busy only
+    // through uncertain layouts, where a server that kept them and one that
+    // dropped them answer differently (destroyClientidUncertain).
+    def destroyableClients: Set[ClientId] =
+        sdb.clients.keys().filter(c => not(destroyClientidUncertain(fs, sdb, c)))
 
     def openSel(s: Sid): SidSel =
         SelRef({ sid: s, kind: KOpen, argSeq: 0 })
@@ -835,12 +871,13 @@ module nfs4 {
     }
 
     // DESTROY_CLIENTID: CLIENTID_BUSY while sessions/state exist, OK on a
-    // bare client record.
+    // bare client record.  A client busy only through uncertain layouts is
+    // left out (destroyableClients).
     action destroyClientid = all {
         MINOR >= 1,
-        sdb.clients.keys().size() > 0,
+        destroyableClients.size() > 0,
         {
-            nondet c = oneOf(sdb.clients.keys())
+            nondet c = oneOf(destroyableClients)
             runC([ RDestroyClientid(c) ])
         },
     }
@@ -1134,6 +1171,44 @@ module nfs4 {
         },
     }
 
+    // PUTFH of a filehandle whose object is gone (NFS4ERR_STALE, RFC 7530
+    // 13.1.2.7 / RFC 8881 15.1.2.7), followed by an operation that would use
+    // it.  The model predicts that PUTFH succeeds and the second operation
+    // is refused -- GETATTR, GETFH, READDIR or LOOKUPP, each through fhGate
+    // -- and PUTFH's accept set lets a server refuse at PUTFH instead, which
+    // ends the compound one operation earlier (opPutfh).  The second
+    // operation must use the current filehandle: one that did not would
+    // succeed in the model's compound and never run in the shorter one.
+    // The handle is always one that was stale before the compound began: a
+    // handle whose object is removed between its PUTFH and its use inside
+    // one compound is not generated, because servers that hold the object
+    // referenced for the length of the compound answer it differently.
+    //
+    // Drawn only by stepFilehandle, as putfhBad is (see testStateid for why
+    // an action does not join an existing flavour's list).
+    action putfhStale = all {
+        genReady,
+        staleInos.size() > 0,
+        {
+            nondet o = oneOf(staleInos)
+            nondet w = oneOf(0.to(3))
+            val use = if (w == 0) RGetattr
+                      else if (w == 1) RGetfh
+                      else if (w == 2) RReaddir
+                      else RLookupp
+            runC(withSess(anyReady, [ RPutfh(o), use ]))
+        },
+    }
+
+    // PUTFH of bytes that are not a filehandle (NFS4ERR_BADHANDLE, RFC 7530
+    // 13.1.2.1 / RFC 8881 15.1.2.1).  The compound ends at the PUTFH at
+    // every minor version and the GETATTR behind it is never evaluated
+    // (opPutfhBad says why 4.0 is no exception).
+    action putfhBad = all {
+        genReady,
+        runC(withSess(anyReady, [ RPutfhBad, RGetattr ])),
+    }
+
     // RESTOREFH (RFC 7530 16.31 / RFC 8881 18.30): with a SAVEFH earlier in
     // the compound the saved handle comes back and GETFH observes it; with no
     // saved handle the op must answer NFS4ERR_RESTOREFH.  SAVEFH was already
@@ -1215,10 +1290,11 @@ module nfs4 {
 
     action nsLink = all {
         genReady,
+        linkSources.size() > 0,
         {
             nondet wm = oneOf(0.to(3))
             nondet wt = oneOf(FTYPES)
-            nondet o = oneOf(liveInos)
+            nondet o = oneOf(linkSources)
             nondet d = oneOf(wide(dirs, wm, wt))
             nondet n = oneOf(NAMES)
             if (delegOther(o, anyReady))
@@ -1635,6 +1711,76 @@ module nfs4 {
         },
     }
 
+    // Live stateids TEST_STATEID may be asked about.  A delegation under
+    // recall is left out: the server revokes it at the recall deadline, after
+    // which the answer is NFS4ERR_DELEG_REVOKED, and the model does not track
+    // that deadline.
+    def tsLiveSids: Set[Sid] =
+        usableOpens.union(usableLocks)
+            .union(usableDelegs.filter(s => not(sdb.delegs.get(s).recalled)))
+            .union(usableLayouts)
+
+    // One of those stateids as TEST_STATEID will be handed it.  pick chooses
+    // the seqid: 0 an argSeq of zero, 1 the current seqid, 2 the one before
+    // it (NFS4ERR_OLD_STATEID), 3 the one after it (NFS4ERR_BAD_STATEID).
+    //
+    // Picks 0 and 1 are both predicted NFS4_OK: an argSeq of zero is the
+    // model's "current seqid, no staleness check" (checkSid).  Whether they
+    // differ on the wire is the replayer's doing.  harness/nfs/nfs4_replay.py
+    // sends the server's current seqid for a zero argSeq (wire_seq), never a
+    // literal zero, so against the servers it replays the two picks are one
+    // request: half of the live entries in tsPool are sent twice, and the
+    // seqid-zero rule of RFC 8881 8.2.2 is not put to those servers by
+    // TEST_STATEID.  A replayer that sends the model's seqid as it stands
+    // does test it.
+    //
+    // Pick 2 on a stateid still at seqid 1 has no earlier seqid to present
+    // and falls through to argSeq zero, which is predicted NFS4_OK.
+    //
+    // A layout stateid is presented with its current seqid whatever the
+    // pick, so neither its earlier seqids (which have rules of their own,
+    // RFC 8881 12.5.3) nor a later one is tested.  stepStateid does not
+    // reach that branch at all: stepStateBody draws no LAYOUTGET, so no
+    // layout is in tsLiveSids there.  It is for a flavour that holds
+    // layouts and draws testStateid.
+    def tsSel(s: Sid, pick: int): SidSel = {
+        val k = sidKindOf(sdb, s)
+        val cur = sidSeqOf(sdb, s, k)
+        SelRef({ sid: s, kind: k,
+                 argSeq: if (k == KLayout or pick == 1) cur
+                         else if (pick == 2 and cur > 1) cur - 1
+                         else if (pick == 3) cur + 1
+                         else 0 })
+    }
+
+    // Everything the walk tests: the two special stateids, which are always
+    // NFS4ERR_BAD_STATEID here, and every live stateid under each seqid.
+    def tsPool: Set[SidSel] =
+        Set(0, 1, 2, 3).fold(Set(SelAnon, SelBypass), (acc, pick) =>
+            acc.union(tsLiveSids.map(s => tsSel(s, pick))))
+
+    // TEST_STATEID (RFC 8881 18.48) of one to three stateids.  The asking
+    // client is drawn independently of the stateids, on purpose: with two
+    // clients that is how "another client's stateid" (NFS4ERR_BAD_STATEID,
+    // the stateids are judged for the client of the session) gets generated
+    // next to the client's own.
+    //
+    // Drawn only by stepStateid.  It is deliberately not a member of any
+    // other flavour's list: adding an action to a list re-rolls every walk
+    // of that flavour, in every cell and for every implementation replayed.
+    action testStateid = all {
+        MINOR >= 1,
+        readyClients.size() > 0,
+        {
+            nondet c = oneOf(readyClients)
+            nondet s1 = oneOf(tsPool)
+            nondet s2 = oneOf(tsPool)
+            nondet s3 = oneOf(tsPool)
+            nondet n = oneOf(Set(1, 2, 3))
+            runC(withSess(c, [ RTestStateid([ s1, s2, s3 ].slice(0, n)) ]))
+        },
+    }
+
     action lockReleaseOwner = all {
         MINOR == 0,
         sdb.locks.keys().size() > 0,
@@ -1894,9 +2040,9 @@ module nfs4 {
     action pnfsLayoutget = all {
         MINOR >= 1,
         caps.pnfs,
-        usableOpens.size() > 0,
+        layoutgetOpens.size() > 0,
         {
-            nondet s = oneOf(usableOpens)
+            nondet s = oneOf(layoutgetOpens)
             val o = sdb.opens.get(s)
             nondet rw = oneOf(Set(false, true))
             nondet lo = oneOf(0.to(MAX_BLOCKS - 1))
@@ -1960,7 +2106,7 @@ module nfs4 {
     // is worth generating, so the gate applies only where pNFS is on.
     action pnfsDeviceinfo = all {
         MINOR >= 1,
-        not(caps.pnfs) or sdb.layouts.keys().size() > 0,
+        not(caps.pnfs) or usableLayouts.size() > 0,
         readyClients.size() > 0,
         {
             nondet c = oneOf(readyClients)
@@ -2441,6 +2587,21 @@ module nfs4 {
         nsGetattr,
     }
 
+    // The open/close/lock workload with TEST_STATEID mixed in, one draw in
+    // three: stateids are created, upgraded, downgraded, closed and freed by
+    // stepStateBody, and tested in between under the wildcard, the current,
+    // the previous and the next seqid, by their owner and by other clients.
+    // A flavour of its own so that a cell opts in with a batch and the
+    // existing flavours' walks stay as they were.  4.1+ only: on 4.0 the
+    // action is never enabled, so this reaches the steps stepState reaches
+    // -- though not as the same seeded walk, since the draw is still among
+    // three branches.  Walked under the invariants by
+    // randomStateidWalkTest in nfs4Test.qnt.
+    action stepStateidBody = any {
+        stepStateBody, stepStateBody,
+        testStateid,
+    }
+
     // Namespace churn (the v3-style workload plus OPEN-created files).
     action stepNamespaceBody = any {
         setupSetclientid, setupSetclientidConfirm,
@@ -2452,6 +2613,26 @@ module nfs4 {
         nsBadName, nsBadName,
         nsUtf8Name, nsUtf8Name,
         nsBindConnToSession,
+    }
+
+    // The namespace workload with invalid filehandles mixed in:
+    // stepNamespaceBody creates and removes objects, which is what makes a
+    // filehandle stale, and putfhStale and putfhBad present what it leaves
+    // behind.  putfhStale is listed twice because it is the one with variety
+    // -- which object went, and which operation follows -- though it cannot
+    // be drawn at all until something has been removed and reaped, so a walk
+    // still presents more bad handles than stale ones; a bad handle is the
+    // same compound every time.  openConfirm is here because a file is
+    // reaped only once its last open is closed, closeOpen needs a confirmed
+    // open, and stepNamespaceBody draws closeOpen but never openConfirm:
+    // without it no file opened in a 4.0 walk is ever closed.  Opens are
+    // still rare in a 4.0 walk, so staleFilehandleRegression is what
+    // presents a removed regular file there.  A flavour of its own, for the
+    // reason stepStateidBody gives.
+    action stepFilehandleBody = any {
+        stepNamespaceBody, stepNamespaceBody, stepNamespaceBody,
+        stepNamespaceBody, stepNamespaceBody,
+        putfhStale, putfhStale, putfhBad, openConfirm,
     }
 
     // Delegation lifecycle: grants, cross-client conflicts (recall +
@@ -2601,7 +2782,9 @@ module nfs4 {
     action stepLease     = if (reclaimPending) reclaimFirst
                            else any { leaseLost, stepBody }
     action stepState     = if (reclaimPending) reclaimFirst else stepStateBody
+    action stepStateid   = if (reclaimPending) reclaimFirst else stepStateidBody
     action stepNamespace = if (reclaimPending) reclaimFirst else stepNamespaceBody
+    action stepFilehandle = if (reclaimPending) reclaimFirst else stepFilehandleBody
     action stepDeleg     = if (reclaimPending) reclaimFirst else stepDelegBody
     action stepData      = if (reclaimPending) reclaimFirst else stepDataBody
     action stepTypes     = if (reclaimPending) reclaimFirst else stepTypesBody
@@ -2738,6 +2921,115 @@ module nfs4 {
                         | LInit(x) => false
                         | LLeaseLost(x) => false
                     })
+
+    // TEST_STATEID, every answer the model predicts, in one fixed trace (4.1+
+    // cells only).  The stepStateid walk reaches NFS4ERR_OLD_STATEID only
+    // after an open or a lock stateid's seqid has advanced and never
+    // presents a closed stateid at all, and a cell without a stepStateid
+    // batch draws no TEST_STATEID from any walk, so the shapes are exported
+    // deterministically.  Open stateid 0 is opened and upgraded (seqid 2),
+    // then tested by its owner under each of tsSel's four picks together
+    // with both special stateids; tested by a second client under the same
+    // four picks; closed; and tested again.  Replayed by
+    // harness/nfs/nfs4_replay.py, picks 0 and 1 are both the current seqid
+    // (see tsSel), so each client presents the current seqid twice, the
+    // previous one and the next one.
+    run testStateidRegression =
+        coverageBootRun
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: 0, claim: OCNull("ts"),
+                       how: HUnchecked({mode: 420, truncate: false}),
+                       access: 1, deny: 0}), RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: 0, claim: OCNull("ts"),
+                       how: HNoCreate, access: 2, deny: 0}), RGetfh])))
+            .then(runC(withSess(0, [RTestStateid([
+                tsSel(0, 0), tsSel(0, 1), tsSel(0, 2), tsSel(0, 3),
+                SelAnon, SelBypass])])))
+            .then(runC([RExchangeId({ownerSym: 2, verfSym: 1})]))
+            .then(runC([RCreateSession({client: 1, csaSeq: 1, backChan: true})]))
+            .then(runC(withSess(1, [RReclaimComplete])))
+            .then(runC(withSess(1, [RTestStateid([
+                tsSel(0, 0), tsSel(0, 1), tsSel(0, 2), tsSel(0, 3)])])))
+            .then(runC(withSess(0, [RPutfh(1),
+                RClose({sid: 0, argSeq: 0, oseq: 0})])))
+            .then(runC(withSess(0, [RTestStateid([
+                SelRef({sid: 0, kind: KOpen, argSeq: 0}),
+                SelRef({sid: 0, kind: KOpen, argSeq: 2})])])))
+
+    // Filehandles a server must refuse, in one fixed trace: a directory, a
+    // symbolic link and a regular file are created and removed, and each
+    // handle is presented again (NFS4ERR_STALE), the file's to GETATTR and
+    // READDIR and the directory's to LOOKUPP as well; then bytes that never
+    // were a filehandle (NFS4ERR_BADHANDLE), and last the root's own handle,
+    // to see that the refusals left the server serving.  The file is opened,
+    // confirmed at 4.0, its delegation returned where the cell serves one,
+    // and closed before its name goes, so no state pins it: a file deleted
+    // while a client still holds its handle is the common case, and servers
+    // treat it apart from a directory.  A cell without a stepFilehandle
+    // batch draws no invalid filehandle from any walk, so the shapes are
+    // exported deterministically.  staleDirLinkFilehandleRegression below
+    // is the same without the regular file.
+    run staleFilehandleRegression =
+        staleDirAndLink
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                ROpen({client: 0, owner: 1, oseq: 1, claim: OCNull("sf"),
+                       how: HGuarded({mode: 420}), access: 3, deny: 0}),
+                RGetfh])))
+            .then({
+                val ds = sdb.delegs.keys().filter(s => sdb.delegs.get(s).file == 3)
+                val ret = if (ds.size() == 0) []
+                          else [RDelegreturn({sid: ds.fold(-1, (_, s) => s),
+                                              kind: KDeleg, argSeq: 0})]
+                if (MINOR == 0)
+                    runC([RPutfh(3), ROpenConfirm({sid: 0, oseq: 2})].concat(ret))
+                else runC(withSess(0, [RPutfh(3), RGetattr].concat(ret)))
+            })
+            .then(runC(withSess(0, [RPutfh(3),
+                RClose({sid: 0, argSeq: 0, oseq: 3})])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sf")])))
+            .expect(staleInos == Set(1, 2, 3))
+            .then(runC(withSess(0, [RPutfh(3), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(3), RReaddir])))
+            .then(staleFilehandleEnd)
+
+    // staleFilehandleRegression without the regular file, for a server that
+    // still serves a regular file's handle for a moment after its last CLOSE
+    // and its REMOVE.  knfsd is one: its threads are kernel threads, so the
+    // final fput of the file it held for the OPEN is put off to a workqueue
+    // (fs/file_table.c), and REMOVE does not wait for it on a local file
+    // system.  Until it runs, the inode is still cached and the handle still
+    // decodes, so whether the GETATTR after the REMOVE gets NFS4ERR_STALE
+    // depends on timing.  A directory and a symbolic link are never opened,
+    // so their handles are stale as soon as their names go.
+    run staleDirLinkFilehandleRegression =
+        staleDirAndLink
+            .expect(staleInos == Set(1, 2))
+            .then(staleFilehandleEnd)
+
+    // The start of both stale-filehandle scenarios: a directory and a
+    // symbolic link are created and removed, and each handle is presented
+    // again (NFS4ERR_STALE).
+    action staleDirAndLink =
+        coverageBootRun
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FDir, name: "sd", mode: 493, target: ""}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT),
+                RCreate({ctype: FLnk, name: "sl", mode: 511, target: "t"}),
+                RGetfh])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sd")])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RRemove("sl")])))
+            .then(runC(withSess(0, [RPutfh(1), RGetattr])))
+            .then(runC(withSess(0, [RPutfh(2), RGetfh])))
+
+    // The end of both: LOOKUPP from the removed directory, bytes that never
+    // were a filehandle (NFS4ERR_BADHANDLE), and last the root's own handle,
+    // to see that the refusals left the server serving.
+    action staleFilehandleEnd =
+        runC(withSess(0, [RPutfh(1), RLookupp]))
+            .then(runC(withSess(0, [RPutfhBad, RGetattr])))
+            .then(runC(withSess(0, [RPutfh(ROOT), RGetattr])))
 
     // SECINFO of an over-long name.  The random walk reaches it only when
     // nsBadName draws both its SECINFO arm and NLONG (one draw in 133), which

@@ -65,6 +65,14 @@ module nfs4Test42 {
 
     def resAt(i: int): OpRes = lastResults[i]
 
+    // The statuses the model accepts from a PUTFH or a RESTOREFH.
+    pure def fhAccept(r: OpRes): Set[int] =
+        match r {
+            | SPutfh(x) => x.stAccept
+            | SRestorefh(x) => x.stAccept
+            | _ => Set()
+        }
+
     val noOpen = { st: -999, sid: -1, seq: 0, needConfirm: false,
                    needConfirmAccept: Set(false), stAccept: Set(),
                    cinfo: { before: 0, after: 0, opaque: false }, deleg: DNone,
@@ -103,6 +111,12 @@ module nfs4Test42 {
                      stAccept: Set() }
         }
 
+    def asDestroyClientid(r) =
+        match r {
+            | SDestroyClientid(x) => x
+            | _ => { st: -999, stAccept: Set() }
+        }
+
     def asLayoutreturn(r) =
         match r {
             | SLayoutreturn(x) => x
@@ -113,6 +127,12 @@ module nfs4Test42 {
         match r {
             | SLayoutcommit(x) => x
             | _ => { st: -999, newSizeBlocks: -1 }
+        }
+
+    def asTestStateid(r) =
+        match r {
+            | STestStateid(x) => x
+            | _ => { st: -999, codes: [-999] }
         }
 
     // The session bootstrap used by every 4.1/4.2 test: EXCHANGE_ID
@@ -217,6 +237,9 @@ module nfs4Test42 {
             .expect(lastStatus == E_NOFILEHANDLE and lastResults.length() == 2)
             .then(runC([ seq0(2), RRestorefh ]))
             .expect(lastStatus == E_RESTOREFH)
+            // From 4.1 NFS4ERR_NOFILEHANDLE supersedes NFS4ERR_RESTOREFH
+            // (RFC 8881 15.1.16.4); both are accepted.
+            .expect(fhAccept(resAt(1)) == Set(E_RESTOREFH, E_NOFILEHANDLE))
             // SAVEFH/RESTOREFH round trip; sfh survives RESTOREFH.
             .then(runC([ seq0(3), RPutrootfh,
                          RCreate({ ctype: FDir, name: "d", mode: 493,
@@ -226,6 +249,8 @@ module nfs4Test42 {
             .then(runC([ seq0(4), RPutfh(1), RSavefh, RPutrootfh,
                          RRestorefh, RGetfh, RRestorefh, RGetfh ]))
             .expect(lastStatus == OK)
+            // A live saved handle comes back with OK alone accepted.
+            .expect(fhAccept(resAt(4)) == Set(OK))
             .expect(match resAt(5) { | SGetfh(x) => x.ino == 1 | _ => false })
             .expect(match resAt(7) { | SGetfh(x) => x.ino == 1 | _ => false })
             // First-error-stops: LOOKUP of a missing name halts before
@@ -655,6 +680,243 @@ module nfs4Test42 {
                                                  argSeq: 0 }) ]))
             .expect(lastStatus == OK and sdb.locks.keys().size() == 0)
 
+    // --- TEST_STATEID (RFC 8881 18.48) ---------------------------------
+
+    // Open stateid 0 of client 0, presented with the given seqid.
+    def tsOpen(seq: int): SidSel =
+        SelRef({ sid: 0, kind: KOpen, argSeq: seq })
+
+    // One open of "f" by client 0, upgraded once: stateid 0, seqid 2.
+    run testStateidSetup =
+        bootRcRun
+            .then(runC([ seq0(1), RPutrootfh,
+                         ROpen({ client: 0, owner: 1, oseq: 0,
+                                 claim: OCNull("f"),
+                                 how: HUnchecked({ mode: 420, truncate: false }),
+                                 access: 1, deny: 0 }), RGetfh ]))
+            .expect(lastStatus == OK and asOpen(resAt(2)).sid == 0 and
+                    asOpen(resAt(2)).seq == 1)
+            .then(runC([ seq0(2), RPutrootfh,
+                         ROpen({ client: 0, owner: 1, oseq: 0,
+                                 claim: OCNull("f"),
+                                 how: HNoCreate,
+                                 access: 2, deny: 0 }), RGetfh ]))
+            .expect(lastStatus == OK and asOpen(resAt(2)).seq == 2)
+
+    // The seqid window.  The compound carries no filehandle at all: the op
+    // needs none.  seqid 0 and the current seqid are valid, an earlier one
+    // is OLD_STATEID, a later one BAD_STATEID; the codes come back in
+    // request order.
+    run testStateidSeqidTest =
+        testStateidSetup
+            .then(runC([ seq0(3), RTestStateid([ tsOpen(0) ]) ]))
+            .expect(lastStatus == OK and lastResults.length() == 2)
+            .expect(asTestStateid(resAt(1)).st == OK and
+                    asTestStateid(resAt(1)).codes == [ OK ])
+            .then(runC([ seq0(4), RTestStateid([ tsOpen(2), tsOpen(1),
+                                                 tsOpen(3) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ OK, E_OLD_STATEID, E_BAD_STATEID ])
+
+    // "There is no check for the type of stateid object" (RFC 8881 18.48.3):
+    // open stateid 0 answers the same whichever kind the request labels it
+    // with.
+    run testStateidKindIgnoredTest =
+        testStateidSetup
+            .then(runC([ seq0(3),
+                         RTestStateid([ SelRef({ sid: 0, kind: KLock,
+                                                 argSeq: 0 }),
+                                        SelRef({ sid: 0, kind: KDeleg,
+                                                 argSeq: 1 }),
+                                        SelRef({ sid: 0, kind: KLayout,
+                                                 argSeq: 3 }) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ OK, E_OLD_STATEID, E_BAD_STATEID ])
+
+    // The special stateids designate no locking state, so each is
+    // BAD_STATEID -- and a bad stateid in the list fails neither the
+    // operation nor the stateids around it.  An empty list is an empty
+    // answer.
+    run testStateidSpecialTest =
+        testStateidSetup
+            .then(runC([ seq0(3), RTestStateid([ SelAnon, SelBypass ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, E_BAD_STATEID ])
+            .then(runC([ seq0(4), RTestStateid([ SelAnon, tsOpen(0),
+                                                 SelBypass, tsOpen(1) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, OK, E_BAD_STATEID, E_OLD_STATEID ])
+            .then(runC([ seq0(5), RTestStateid([]) ]))
+            .expect(lastStatus == OK and lastResults.length() == 2)
+            .expect(asTestStateid(resAt(1)).st == OK and
+                    asTestStateid(resAt(1)).codes == [])
+
+    // TEST_STATEID only reads: the state it leaves is the state the bare
+    // SEQUENCE leaves.  And because its own status is NFS4_OK even when
+    // every stateid is bad, the compound carries on past it.
+    run testStateidReadOnlyTest =
+        testStateidSetup
+            .expect(evalCompound(fs, sdb, MINOR, caps, tag,
+                                 [ seq0(3), RTestStateid([ tsOpen(0),
+                                                           tsOpen(1),
+                                                           SelAnon ]) ]).sdb2 ==
+                    evalCompound(fs, sdb, MINOR, caps, tag,
+                                 [ seq0(3) ]).sdb2)
+            .then(runC([ seq0(3), RTestStateid([ SelAnon, tsOpen(3) ]),
+                         RPutrootfh, RGetfh ]))
+            .expect(lastStatus == OK and lastResults.length() == 4)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, E_BAD_STATEID ])
+            .expect(sdb.opens.get(0).seq == 2)
+
+    // After CLOSE the stateid designates nothing.
+    run testStateidClosedTest =
+        testStateidSetup
+            .then(runC([ seq0(3), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(sdb.opens.keys().contains(0)))
+            .then(runC([ seq0(4), RTestStateid([ tsOpen(0), tsOpen(2) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, E_BAD_STATEID ])
+
+    // "All stateids are interpreted as being associated with the client for
+    // the current session" (RFC 8881 18.48.3): client 0's live open stateid
+    // (seqid 2) is BAD_STATEID when client 1 asks about it, whatever seqid
+    // client 1 presents -- zero, a superseded one, the current one or a
+    // later one -- and still OK for client 0.
+    run testStateidOtherClientTest =
+        testStateidSetup
+            .then(runC([ RExchangeId({ ownerSym: 2, verfSym: 1 }) ]))
+            .then(runC([ RCreateSession({ client: 1, csaSeq: 1,
+                                          backChan: true }) ]))
+            .expect(lastStatus == OK)
+            .then(runC([ RSequence({ sess: 1, slot: 0, seq: 1,
+                                     cacheThis: true }),
+                         RTestStateid([ tsOpen(0), tsOpen(1), tsOpen(2),
+                                        tsOpen(3) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, E_BAD_STATEID, E_BAD_STATEID,
+                      E_BAD_STATEID ])
+            .then(runC([ seq0(3), RTestStateid([ tsOpen(0) ]) ]))
+            .expect(asTestStateid(resAt(1)).codes == [ OK ])
+
+    // A lock stateid released by FREE_STATEID is BAD_STATEID afterwards.
+    // (lockConflictSplitTest ends with client 0's lock stateid 2 freed and
+    // client 1 holding open stateid 3.)
+    run testStateidFreedLockTest =
+        lockConflictSplitTest
+            .then(runC([ seq0(9),
+                         RTestStateid([ SelRef({ sid: 2, kind: KLock,
+                                                 argSeq: 0 }),
+                                        SelRef({ sid: 3, kind: KOpen,
+                                                 argSeq: 0 }) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, E_BAD_STATEID ])
+            .then(runC([ RSequence({ sess: 1, slot: 0, seq: 4,
+                                     cacheThis: true }),
+                         RTestStateid([ SelRef({ sid: 3, kind: KOpen,
+                                                 argSeq: 0 }) ]) ]))
+            .expect(asTestStateid(resAt(1)).codes == [ OK ])
+
+    // A selector for stateid sid under seqid seq.  The kind is only a label
+    // here (testStateidKindIgnoredTest); it is given truthfully.
+    def tsRef(sid: int, kind: SidKind, seq: int): SidSel =
+        SelRef({ sid: sid, kind: kind, argSeq: seq })
+
+    // One LIVE stateid of each kind that is not an open: a lock stateid, a
+    // delegation and a layout, all client 0's.  Each is found in its own
+    // table and judged by its own record: OK at its current seqid,
+    // OLD_STATEID behind it, BAD_STATEID past it, and BAD_STATEID for
+    // client 1 whatever the seqid.  (The delegation stays at seqid 1, so it
+    // has no superseded seqid to present.)
+    //
+    // Two answers are pinned here on purpose:
+    //
+    // - a layout stateid under argSeq zero is OK.  Zero is the model's
+    //   "current seqid" form, not a literal zero on the wire, which a layout
+    //   stateid may not carry (RFC 8881 12.5.3); the walk never presents it
+    //   (tsSel).
+    // - a delegation under recall is still OK: it stays valid until it is
+    //   returned or the server revokes it, and the model has no revocation
+    //   deadline.  The walk leaves recalled delegations out (tsLiveSids)
+    //   because a server may by then have revoked one.
+    run testStateidLiveKindsTest =
+        openCreateRun
+            // Lock stateid 2, advanced to seqid 2 by a partial unlock.
+            .then(runC([ seq0(2), RPutfh(1),
+                         RLock({ wr: true, lo: 0, hi: 6, newOwner: true,
+                                 openSid: 0, lockSid: -1, lockOwner: 6,
+                                 oseq: 0, lseq: 0 }) ]))
+            .expect(lastStatus == OK and asLock(resAt(2)).seq == 1)
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLocku({ sid: 2, argSeq: 0, lseq: 0, lo: 2, hi: 4 }) ]))
+            .expect(lastStatus == OK and sdb.locks.get(2).seq == 2)
+            // Layout stateid 3, advanced to seqid 2 by a second LAYOUTGET.
+            .then(runC([ seq0(4), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 4,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and asLayoutget(resAt(2)).seq == 1)
+            .then(runC([ seq0(5), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 4, hi: 6,
+                                      sel: SelRef({ sid: 3, kind: KLayout,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and asLayoutget(resAt(2)).seq == 2)
+            .expect(sdb.locks.keys() == Set(2) and
+                    sdb.delegs.keys() == Set(1) and
+                    sdb.layouts.keys() == Set(3) and
+                    sdb.delegs.get(1).seq == 1)
+            // The owner.
+            .then(runC([ seq0(6),
+                         RTestStateid([ tsRef(2, KLock, 2), tsRef(2, KLock, 1),
+                                        tsRef(2, KLock, 3),
+                                        tsRef(1, KDeleg, 1),
+                                        tsRef(1, KDeleg, 2),
+                                        tsRef(3, KLayout, 2),
+                                        tsRef(3, KLayout, 1),
+                                        tsRef(3, KLayout, 3),
+                                        tsRef(3, KLayout, 0) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ OK, E_OLD_STATEID, E_BAD_STATEID,
+                      OK, E_BAD_STATEID,
+                      OK, E_OLD_STATEID, E_BAD_STATEID, OK ])
+            // Another client.
+            .then(runC([ RExchangeId({ ownerSym: 2, verfSym: 1 }) ]))
+            .then(runC([ RCreateSession({ client: 1, csaSeq: 1,
+                                          backChan: true }) ]))
+            .expect(lastStatus == OK)
+            .then(runC([ RSequence({ sess: 1, slot: 0, seq: 1,
+                                     cacheThis: true }),
+                         RTestStateid([ tsRef(2, KLock, 2), tsRef(2, KLock, 1),
+                                        tsRef(1, KDeleg, 1),
+                                        tsRef(3, KLayout, 2),
+                                        tsRef(3, KLayout, 1) ]) ]))
+            .expect(lastStatus == OK)
+            .expect(asTestStateid(resAt(1)).codes ==
+                    [ E_BAD_STATEID, E_BAD_STATEID, E_BAD_STATEID,
+                      E_BAD_STATEID, E_BAD_STATEID ])
+            // Client 1 opens the file for writing: client 0's write
+            // delegation is recalled, and is still a valid stateid.
+            .then(runC([ RSequence({ sess: 1, slot: 1, seq: 1,
+                                     cacheThis: false }),
+                         RReclaimComplete ]))
+            .then(runC([ RSequence({ sess: 1, slot: 0, seq: 2,
+                                     cacheThis: true }), RPutrootfh,
+                         ROpen({ client: 1, owner: 1, oseq: 0,
+                                 claim: OCNull("f"), how: HNoCreate,
+                                 access: 2, deny: 0 }) ]))
+            .expect(lastStatus == E_DELAY and sdb.delegs.get(1).recalled)
+            .then(runC([ seq0(7), RTestStateid([ tsRef(1, KDeleg, 1) ]) ]))
+            .expect(asTestStateid(resAt(1)).codes == [ OK ])
+
     // --- I/O through lock and delegation stateids ---------------------
 
     // A lock stateid carries its open's access (RFC 7530 16.32.4 / RFC 8881
@@ -971,6 +1233,273 @@ module nfs4Test42 {
             .then(runC([ seq0(8), RPutfh(1),
                          RLayoutcommit({ sid: 2, lo: 0, hi: 1 }) ]))
             .expect(lastStatus == E_BAD_STATEID)
+
+    // REMOVE of the last link of an open file changes no layout state.  RFC
+    // 8881 12.5.5 lets a server recall the layouts at the REMOVE, at the last
+    // close or not at all, so the model commits to none of these: the layout
+    // stays in place but becomes uncertain, the generator presents neither it
+    // nor a LAYOUTGET on the file, and a LAYOUTGET that reaches the file
+    // anyway accepts every answer those choices allow.  NFS4ERR_BAD_STATEID is
+    // among them only when the stateid presented is a layout stateid.
+    run layoutRemoveLastLinkTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .expect(asLayoutget(resAt(2)).stAccept == Set(OK))
+            .expect(usableLayouts.contains(2) and layoutgetOpens.contains(0))
+            // A second open of the file, closed again, leaves a freed open
+            // stateid to present after the REMOVE.  It comes with a read
+            // delegation (sid 4), returned so that only open 0 pins the file.
+            .then(runC([ seq0(4), RPutrootfh,
+                         ROpen({ client: 0, owner: 2, oseq: 0,
+                                 claim: OCNull("f"), how: HNoCreate,
+                                 access: 1, deny: 0 }) ]))
+            .expect(lastStatus == OK and asOpen(resAt(2)).sid == 3)
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 3, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and sdb.freedSids.contains(3))
+            .then(runC([ seq0(6), RPutfh(1),
+                         RDelegreturn({ sid: 4, kind: KDeleg, argSeq: 0 }) ]))
+            .expect(lastStatus == OK and sdb.delegs.keys().size() == 0)
+            .then(runC([ seq0(7), RPutrootfh, RRemove("f") ]))
+            .expect(lastStatus == OK)
+            // Layout state is exactly as it was before the REMOVE.
+            .expect(sdb.layouts.keys() == Set(2) and
+                    not(sdb.freedSids.contains(2)) and
+                    sdb.layouts.get(2).file == 1 and
+                    sdb.layouts.get(2).seq == 1)
+            // The open pins the orphan; the layout does not.
+            .expect(fsLive(fs, 1) and fsGet(fs, 1).nlink == 0)
+            // The layout is uncertain and out of generation, and so is any
+            // LAYOUTGET on the file.
+            .expect(layoutUncertain(fs, sdb, 2))
+            .expect(not(usableLayouts.contains(2)))
+            .expect(usableOpens.contains(0) and not(layoutgetOpens.contains(0)))
+            // The layout stateid: every answer, BAD_STATEID included.
+            .then(runC([ seq0(8), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 2, kind: KLayout,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK)
+            .expect(asLayoutget(resAt(2)).stAccept ==
+                    Set(OK, E_RECALLCONFLICT, E_LAYOUTUNAVAILABLE,
+                        E_BAD_STATEID))
+            // The open stateid: every status.
+            .then(runC([ seq0(9), RPutfh(1),
+                         RLayoutget({ rw: false, lo: 0, hi: 1,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK)
+            .expect(asLayoutget(resAt(2)).stAccept ==
+                    Set(OK, E_RECALLCONFLICT, E_LAYOUTUNAVAILABLE))
+            // A freed open stateid or a made-up one is BAD_STATEID at every
+            // server, and nothing else is accepted.
+            .then(runC([ seq0(10), RPutfh(1),
+                         RLayoutget({ rw: false, lo: 0, hi: 1,
+                                      sel: SelRef({ sid: 3, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == E_BAD_STATEID)
+            .expect(asLayoutget(resAt(2)).stAccept == Set(E_BAD_STATEID))
+            .then(runC([ seq0(11), RPutfh(1),
+                         RLayoutget({ rw: false, lo: 0, hi: 1,
+                                      sel: SelRef({ sid: 99, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == E_BAD_STATEID)
+            .expect(asLayoutget(resAt(2)).stAccept == Set(E_BAD_STATEID))
+            // Last close reaps it, as before; the layout is left in place.
+            .then(runC([ seq0(12), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(sdb.layouts.keys() == Set(2) and layoutUncertain(fs, sdb, 2))
+
+    // A client whose only state left is a layout on a removed and reaped file
+    // is CLIENTID_BUSY at a server that kept the layout and destroyable at
+    // one that dropped it.  DESTROY_CLIENTID accepts both and is not
+    // generated for that client; while a session or an open remains, the
+    // answer is CLIENTID_BUSY alone.
+    run layoutDestroyClientidTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("f") ]))
+            .expect(lastStatus == OK)
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(sdb.layouts.keys() == Set(2))
+            // The session alone keeps the client busy at every server.
+            .expect(not(destroyClientidUncertain(fs, sdb, 0)))
+            .expect(destroyableClients.contains(0))
+            .then(runC([ RDestroyClientid(0) ]))
+            .expect(lastStatus == E_CLIENTID_BUSY)
+            .expect(asDestroyClientid(resAt(0)).stAccept ==
+                    Set(E_CLIENTID_BUSY))
+            .then(runC([ RDestroySession(0) ]))
+            .expect(lastStatus == OK)
+            // Now only the uncertain layout remains.
+            .expect(destroyClientidUncertain(fs, sdb, 0))
+            .expect(not(destroyableClients.contains(0)))
+            .then(runC([ RDestroyClientid(0) ]))
+            .expect(lastStatus == E_CLIENTID_BUSY)
+            .expect(asDestroyClientid(resAt(0)).stAccept ==
+                    Set(E_CLIENTID_BUSY, OK))
+            .expect(sdb.clients.keys().contains(0) and
+                    sdb.layouts.keys() == Set(2))
+
+    // The state right after the REMOVE of a file that is still open and has
+    // a layout: open 0 on the unlinked file, layout 2 uncertain.
+    run layoutRemovedSetup =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("f") ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .expect(fsLive(fs, 1) and fsGet(fs, 1).nlink == 0)
+            .expect(layoutUncertain(fs, sdb, 2) and usableOpens.contains(0))
+
+    // The layout actions draw from the filtered sets, so none is generated
+    // for an uncertain layout.  Each run fails when its action has no
+    // enabled step, which is what points the action back at an unfiltered
+    // set would break.
+    run layoutgetNotGeneratedOnUnlinkedTest =
+        layoutRemovedSetup.then(pnfsLayoutget).fail()
+
+    run layoutreturnNotGeneratedOnUncertainTest =
+        layoutRemovedSetup.then(pnfsLayoutreturn).fail()
+
+    run layoutcommitNotGeneratedOnUncertainTest =
+        layoutRemovedSetup.then(pnfsLayoutcommit).fail()
+
+    // Only an uncertain layout is left, so a server may already have dropped
+    // its device ID (RFC 8881 12.2.10, 18.40.3 NFS4ERR_NOENT).
+    run deviceinfoNotGeneratedOnUncertainTest =
+        layoutRemovedSetup.then(pnfsDeviceinfo).fail()
+
+    run destroyClientidNotGeneratedOnUncertainTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("f") ]))
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .then(runC([ RDestroySession(0) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .expect(destroyClientidUncertain(fs, sdb, 0))
+            .then(destroyClientid).fail()
+
+    // A LINK back to a file with no links left would make its layout certain
+    // again, so with pNFS on such a source is never generated and the layout
+    // stays out of generation.  (The op itself is still accepted when a
+    // trace carries it; only the generator keeps away.)
+    run layoutUnlinkedNoLinkBackTest =
+        layoutRemovedSetup
+            .expect(not(linkSources.contains(1)))
+            .expect(linkSources.contains(0))
+            .expect(not(usableLayouts.contains(2)) and
+                    not(layoutgetOpens.contains(0)))
+            // The generated LINK never takes the unlinked file as its source,
+            // whichever source and names it draws.
+            .then(nsLink)
+            .expect(fsGet(fs, 1).nlink == 0 and layoutUncertain(fs, sdb, 2))
+            .expect(not(usableLayouts.contains(2)) and
+                    not(layoutgetOpens.contains(0)))
+
+    // RENAME over the last link of a regular file changes no layout state
+    // either: the replaced file, still open, keeps its layout, which is now
+    // uncertain exactly as after REMOVE.
+    run layoutRenameLastLinkTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .then(runC([ seq0(4), RPutrootfh,
+                         ROpen({ client: 0, owner: 2, oseq: 0,
+                                 claim: OCNull("g"),
+                                 how: HGuarded({ mode: 420 }),
+                                 access: 1, deny: 0 }) ]))
+            .expect(lastStatus == OK)
+            .then(runC([ seq0(5), RPutrootfh, RSavefh, RPutrootfh,
+                         RRename({ oldname: "g", newname: "f" }) ]))
+            .expect(lastStatus == OK)
+            .expect(sdb.layouts.keys() == Set(2) and
+                    not(sdb.freedSids.contains(2)) and
+                    sdb.layouts.get(2).seq == 1)
+            .expect(fsLive(fs, 1) and fsGet(fs, 1).nlink == 0)
+            .expect(layoutUncertain(fs, sdb, 2))
+            .expect(not(usableLayouts.contains(2)) and
+                    not(layoutgetOpens.contains(0)))
+            .then(runC([ seq0(6), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 2, kind: KLayout,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK)
+            .expect(asLayoutget(resAt(2)).stAccept ==
+                    Set(OK, E_RECALLCONFLICT, E_LAYOUTUNAVAILABLE,
+                        E_BAD_STATEID))
+            .then(runC([ seq0(7), RPutfh(1),
+                         RLayoutget({ rw: false, lo: 0, hi: 1,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK)
+            .expect(asLayoutget(resAt(2)).stAccept ==
+                    Set(OK, E_RECALLCONFLICT, E_LAYOUTUNAVAILABLE))
+
+    // RENAME onto the source itself, or onto another hard link of it, is a
+    // POSIX no-op: nothing is replaced, the file keeps a link, and its
+    // layout stays certain and in generation.
+    run layoutRenameSameFileTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .then(runC([ seq0(4), RPutrootfh, RSavefh, RPutrootfh,
+                         RRename({ oldname: "f", newname: "f" }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .expect(not(layoutUncertain(fs, sdb, 2)) and
+                    usableLayouts.contains(2))
+            .then(runC([ seq0(5), RPutfh(1), RSavefh, RPutrootfh,
+                         RLink("h") ]))
+            .expect(lastStatus == OK and fsGet(fs, 1).nlink == 2)
+            .then(runC([ seq0(6), RPutrootfh, RSavefh, RPutrootfh,
+                         RRename({ oldname: "h", newname: "f" }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .expect(fsGet(fs, 1).nlink == 2)
+            .expect(not(layoutUncertain(fs, sdb, 2)) and
+                    usableLayouts.contains(2) and
+                    layoutgetOpens.contains(0))
+            // A linked file's LAYOUTGET has the one answer.
+            .then(runC([ seq0(7), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 2, kind: KLayout,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK)
+            .expect(asLayoutget(resAt(2)).stAccept == Set(OK))
 
     // CLONE resolves its stateids as concrete open/lock/delegation state
     // (cloneSidGate), and a layout stateid carries none of those -- it
@@ -1321,6 +1850,108 @@ module nfs4Test42 {
                          RLink("z") ]))
             .expect(lastStatus == E_ISDIR)
 
+    // --- stale and bad filehandles ------------------------------------
+    // The model predicts the longer compound -- PUTFH succeeds, the first
+    // use refuses -- and accepts the refusal at PUTFH.
+
+    // A directory (ino 1) and a symbolic link (ino 2), created and removed.
+    run staleFhSetup =
+        bootRcRun
+            .then(runC([ seq0(1), RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .expect(lastStatus == OK and fsLive(fs, 1))
+            .then(runC([ seq0(2), RPutrootfh,
+                         RCreate({ ctype: FLnk, name: "l", mode: 511,
+                                   target: "t" }), RGetfh ]))
+            .expect(lastStatus == OK and fsLive(fs, 2))
+            .expect(staleInos == Set())
+            .then(runC([ seq0(3), RPutrootfh, RRemove("d") ]))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("l") ]))
+            .expect(lastStatus == OK and staleInos == Set(1, 2))
+
+    // PUTFH of each succeeds with NFS4ERR_STALE in its accept set, and the
+    // operation behind it answers NFS4ERR_STALE.  A live handle's PUTFH
+    // accepts OK alone.
+    run staleFhTest =
+        staleFhSetup
+            .then(runC([ seq0(5), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 3)
+            .expect(statusOf(resAt(1)) == OK and
+                    fhAccept(resAt(1)) == Set(OK, E_STALE) and
+                    statusOf(resAt(2)) == E_STALE)
+            .then(runC([ seq0(6), RPutfh(2), RGetfh ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 3)
+            .expect(fhAccept(resAt(1)) == Set(OK, E_STALE))
+            .then(runC([ seq0(7), RPutfh(ROOT), RGetattr ]))
+            .expect(lastStatus == OK and fhAccept(resAt(1)) == Set(OK))
+
+    // Bytes that are not a filehandle: NFS4ERR_BADHANDLE at PUTFH, so the
+    // GETATTR behind it has no result.
+    run badFhTest =
+        bootRcRun
+            .then(runC([ seq0(1), RPutfhBad, RGetattr ]))
+            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 2)
+            .expect(statusOf(resAt(1)) == E_BADHANDLE and
+                    fhAccept(resAt(1)) == Set(E_BADHANDLE))
+            .then(runC([ seq0(2), RPutrootfh, RGetattr ]))
+            .expect(lastStatus == OK)
+
+    // A file removed while it is open is not stale: its filehandle works
+    // until the last close reaps it, and only then is it a stale one.
+    run staleFhOpenFileTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutrootfh, RRemove("f") ]))
+            .expect(lastStatus == OK and fsLive(fs, 1))
+            .expect(staleInos == Set())
+            .then(runC([ seq0(4), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == OK and fhAccept(resAt(1)) == Set(OK))
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(staleInos == Set(1))
+            .then(runC([ seq0(6), RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 3)
+            .expect(fhAccept(resAt(1)) == Set(OK, E_STALE))
+
+    // A removed and reaped file that a layout still names is not presented:
+    // whether its filehandle is stale is the server's choice (usableLayouts).
+    run staleFhLayoutHeldBackTest =
+        openCreateRun
+            .then(runC([ seq0(2), RPutfh(1),
+                         RDelegreturn({ sid: 1, kind: KDeleg, argSeq: 0 }) ]))
+            .then(runC([ seq0(3), RPutfh(1),
+                         RLayoutget({ rw: true, lo: 0, hi: 2,
+                                      sel: SelRef({ sid: 0, kind: KOpen,
+                                                    argSeq: 0 }) }) ]))
+            .expect(lastStatus == OK and sdb.layouts.keys() == Set(2))
+            .then(runC([ seq0(4), RPutrootfh, RRemove("f") ]))
+            .then(runC([ seq0(5), RPutfh(1),
+                         RClose({ sid: 0, argSeq: 0, oseq: 0 }) ]))
+            .expect(lastStatus == OK and not(fsLive(fs, 1)))
+            .expect(fs.removed.contains(1) and staleInos == Set())
+
+    // A handle that goes stale inside one compound: PUTFH accepted it while
+    // its object was there, so its accept set is OK alone.  RESTOREFH brings
+    // it back after the REMOVE and may refuse it itself (RFC 7530 13.2 /
+    // RFC 8881 15.2 list NFS4ERR_STALE for it); the model predicts the
+    // GETATTR behind it refusing and accepts the refusal at RESTOREFH.
+    // (Not generated -- see putfhStale.)
+    run staleFhInsideCompoundTest =
+        bootRcRun
+            .then(runC([ seq0(1), RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .then(runC([ seq0(2), RPutfh(1), RSavefh, RPutrootfh,
+                         RRemove("d"), RRestorefh, RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 7)
+            .expect(fhAccept(resAt(1)) == Set(OK) and
+                    statusOf(resAt(5)) == OK and
+                    fhAccept(resAt(5)) == Set(OK, E_STALE) and
+                    statusOf(resAt(6)) == E_STALE)
+
     // A long random walk preserves the structural invariants.
     run randomWalkTest =
         init.then(120.reps(_ => all { inv, step }))
@@ -1331,6 +1962,16 @@ module nfs4Test42 {
 
     run randomDataWalkTest =
         init.then(80.reps(_ => all { inv, stepData }))
+
+    // The state workload with TEST_STATEID drawn in between: the only walk
+    // in this repository that runs testStateid and its pool (tsLiveSids,
+    // tsSel, tsPool), since no cell here has a stepStateid batch.
+    run randomStateidWalkTest =
+        init.then(80.reps(_ => all { inv, stepStateid }))
+
+    // So does the namespace walk with invalid filehandles mixed in.
+    run randomFilehandleWalkTest =
+        init.then(120.reps(_ => all { inv, stepFilehandle }))
 }
 
 // ---------------------------------------------------------------------
@@ -1389,6 +2030,14 @@ module nfs4Test40 {
         }
 
     def resAt(i: int): OpRes = lastResults[i]
+
+    // The statuses the model accepts from a PUTFH or a RESTOREFH.
+    pure def fhAccept(r: OpRes): Set[int] =
+        match r {
+            | SPutfh(x) => x.stAccept
+            | SRestorefh(x) => x.stAccept
+            | _ => Set()
+        }
 
     def asOpen(r) =
         match r {
@@ -1648,6 +2297,60 @@ module nfs4Test40 {
             .then(runC([ RPutrootfh, RGetxattr("xa") ]))
             .expect(lastStatus == E_OP_ILLEGAL)
 
+    // TEST_STATEID is a 4.1 operation (RFC 8881 18.48).
+    run testStateidMinorGateTest =
+        boot40
+            .then(runC([ RTestStateid([ SelAnon ]) ]))
+            .expect(lastStatus == E_OP_ILLEGAL and lastResults.length() == 1)
+
+    // --- stale and bad filehandles at 4.0 -------------------------------
+    // As at 4.2: a stale handle may be refused at PUTFH or at its first
+    // use, a bad one is refused at PUTFH.
+
+    // PUTFH of a removed directory and of a removed symbolic link succeed;
+    // GETATTR and GETFH behind them answer NFS4ERR_STALE.
+    run staleFhDeferredTest =
+        boot40
+            .then(runC([ RPutrootfh,
+                         RCreate({ ctype: FDir, name: "d", mode: 493,
+                                   target: "" }), RGetfh ]))
+            .then(runC([ RPutrootfh,
+                         RCreate({ ctype: FLnk, name: "l", mode: 511,
+                                   target: "t" }), RGetfh ]))
+            .then(runC([ RPutrootfh, RRemove("d") ]))
+            .then(runC([ RPutrootfh, RRemove("l") ]))
+            .expect(lastStatus == OK and staleInos == Set(1, 2))
+            .then(runC([ RPutfh(1) ]))
+            .expect(lastStatus == OK and lastResults.length() == 1)
+            .expect(fhAccept(resAt(0)) == Set(OK, E_STALE))
+            .then(runC([ RPutfh(1), RGetattr ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .expect(statusOf(resAt(0)) == OK and
+                    statusOf(resAt(1)) == E_STALE)
+            .then(runC([ RPutfh(2), RGetfh ]))
+            .expect(lastStatus == E_STALE and lastResults.length() == 2)
+            .expect(statusOf(resAt(0)) == OK and
+                    fhAccept(resAt(0)) == Set(OK, E_STALE))
+
+    // At 4.0 too PUTFH refuses bytes that are not a filehandle: RFC 7530
+    // 13.1.2.1 says a handle PUTFH accepted cannot later produce
+    // NFS4ERR_BADHANDLE.  The next compound starts clean.
+    run badFh40Test =
+        boot40
+            .then(runC([ RPutfhBad, RGetattr ]))
+            .expect(lastStatus == E_BADHANDLE and lastResults.length() == 1)
+            .expect(fhAccept(resAt(0)) == Set(E_BADHANDLE))
+            .then(runC([ RPutrootfh, RGetattr ]))
+            .expect(lastStatus == OK)
+
+    // RESTOREFH with no saved handle: NFS4ERR_RESTOREFH alone at 4.0
+    // (RFC 7530 16.29.4); 4.1 is in compoundThreadingTest.
+    run restorefhNoSaved40Test =
+        boot40
+            .then(runC([ RPutrootfh, RRestorefh ]))
+            .expect(lastStatus == E_RESTOREFH and lastResults.length() == 2)
+            .expect(fhAccept(resAt(1)) == Set(E_RESTOREFH))
+
     run randomWalk40Test =
         init.then(120.reps(_ => all { inv, step }))
 
@@ -1655,4 +2358,9 @@ module nfs4Test40 {
     // (tombstones, expired stateids, the orphan reap) runs under inv.
     run randomLeaseWalk40Test =
         init.then(120.reps(_ => all { inv, stepLease }))
+
+    // The namespace walk with invalid filehandles mixed in, at 4.0, where a
+    // bad handle reaches the operation behind its PUTFH too.
+    run randomFilehandleWalk40Test =
+        init.then(120.reps(_ => all { inv, stepFilehandle }))
 }

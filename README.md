@@ -21,6 +21,7 @@ Each suite under `quint/` is an independent model:
 | `quint/nfsaux`  | the four protocols around NFSv3: portmap/rpcbind, MOUNT, NLM, NSM | RFC 1833, RFC 1813 App. I+II |
 | `quint/s3`      | the Amazon S3 REST API, scoped to a filesystem-backed gateway | AWS S3 API Reference (2006-03-01) |
 | `quint/nfsdrc`  | the duplicate-request caches of NFSv3 and NFSv4.0 | RFC 1813, RFC 7530, RFC 8881 §2.10.6 |
+| `quint/nfssession` | the lifetime of an NFSv4.1 session: admission and retirement | RFC 8881 §2.10, §18.37, §18.46 |
 
 [`quint/README.md`](quint/README.md) is the tour: what each model covers and
 leaves out, the shape they share, and how to read one.

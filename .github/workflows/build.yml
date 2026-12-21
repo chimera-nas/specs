@@ -96,6 +96,12 @@ jobs:
               # silently, which is how the old bundle-era gates went quiet.
               ctest --test-dir build --output-on-failure -L devliveness \
                     --no-tests=error -j "$(nproc)"
+              # The model checks that no corpus covers: today, simulating every
+              # hand-written instance in quint/nfs/nfs4_run.qnt (see the
+              # "nfs4 run instances" block in CMakeLists.txt).  A separate call
+              # so --no-tests=error guards each label on its own.
+              ctest --test-dir build --output-on-failure -L models \
+                    --no-tests=error
               # Archived INSIDE the container, and it has to be: build/ is
               # created here by root through the bind mount, so the runner user
               # cannot write into it from the host.  (The bundle target this
