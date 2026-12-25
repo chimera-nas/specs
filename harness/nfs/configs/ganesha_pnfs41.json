@@ -23,7 +23,8 @@
     "G4-compound-shape-no-result",
     "G4-compound-tag-length-limit",
     "G4-verify-wide-trivial-match",
-    "G4-bindconn-direction-accepted"
+    "G4-bindconn-direction-accepted",
+    "G4-bindconn-channel-change-accepted"
   ],
 
   "batches": [

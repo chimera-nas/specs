@@ -49,6 +49,8 @@
     "G4-setattr-share-denied",
     "G4-exchange-id-no-confirmed-r",
     "G4-bindconn-direction-accepted",
+    // ganesha never refuses a change to a connection's channels.
+    "G4-bindconn-channel-change-accepted",
     "G4-seek-at-eof-not-nxio",
     // Reached only by the testStateidRegression scenario: no batch of this
     // cell draws TEST_STATEID from a walk.

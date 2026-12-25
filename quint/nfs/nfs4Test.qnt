@@ -221,6 +221,87 @@ module nfs4Test42 {
             .expect(not(sdb.clients.keys().contains(0)) and
                     sdb.clients.get(1).confirmed)
 
+    // BIND_CONN_TO_SESSION on the session's own connection, which
+    // CREATE_SESSION associated already (RFC 8881 18.34.3): a request that
+    // asks for no change to the connection's channels is NFS4_OK, one that
+    // demands a change is NFS4ERR_INVAL and changes nothing.  Session 0 was
+    // created with the back channel, so its connection carries both.
+    def bind(s: SessId, d: int): OpReq = RBindConnToSession({ sess: s, dir: d })
+
+    run bindConnBothTest =
+        bootRun
+            // Plain FORE and plain BACK demand one channel only: refused.
+            .expect(evalCompound(fs, sdb, MINOR, caps, tag,
+                                 [ bind(0, 1) ]).sdb2 == sdb)
+            .then(runC([ bind(0, 1) ]))
+            .expect(lastStatus == E_INVAL)
+            .then(runC([ bind(0, 2) ]))
+            .expect(lastStatus == E_INVAL)
+            .expect(sdb.sessions.get(0).backChan)
+            // Either _OR_BOTH accepts both: no change, NFS4_OK.
+            .then(runC([ bind(0, 3) ]))
+            .expect(lastStatus == OK and sdb.sessions.get(0).backChan)
+            .then(runC([ bind(0, 7) ]))
+            .expect(lastStatus == OK and sdb.sessions.get(0).backChan)
+            // Not a channel_dir_from_client4 value: INVAL as before.
+            .then(runC([ bind(0, 5) ]))
+            .expect(lastStatus == E_INVAL)
+            // An unknown session is still BADSESSION, whatever the direction.
+            .then(runC([ bind(9, 1) ]))
+            .expect(lastStatus == E_BADSESSION)
+
+    // A session created without the back channel: its connection is fore
+    // only.  FORE is the association as it is; BACK and BACK_OR_BOTH demand
+    // the back channel and are refused; FORE_OR_BOTH is accepted and adds the
+    // back channel (as Linux nfsd does), after which the connection carries
+    // both and plain FORE is refused.
+    run bindConnForeOnlyTest =
+        bootRun
+            .then(runC([ RExchangeId({ ownerSym: 2, verfSym: 1 }) ]))
+            .then(runC([ RCreateSession({ client: 1, csaSeq: 1,
+                                          backChan: false }) ]))
+            .expect(lastStatus == OK and not(sdb.sessions.get(1).backChan))
+            .expect(not(sdb.clients.get(1).cbUp))
+            .then(runC([ bind(1, 2) ]))
+            .expect(lastStatus == E_INVAL and not(sdb.sessions.get(1).backChan))
+            .then(runC([ bind(1, 7) ]))
+            .expect(lastStatus == E_INVAL and not(sdb.sessions.get(1).backChan))
+            .expect(not(sdb.clients.get(1).cbUp))
+            .then(runC([ bind(1, 1) ]))
+            .expect(lastStatus == OK and not(sdb.sessions.get(1).backChan))
+            .then(runC([ bind(1, 3) ]))
+            .expect(lastStatus == OK and sdb.sessions.get(1).backChan)
+            .expect(sdb.clients.get(1).cbUp)
+            .then(runC([ bind(1, 1) ]))
+            .expect(lastStatus == E_INVAL)
+            .then(runC([ bind(1, 7) ]))
+            .expect(lastStatus == OK and sdb.sessions.get(1).backChan)
+            // Session 0's connection is untouched by any of it.
+            .expect(sdb.sessions.get(0).backChan)
+
+    // G4-bindconn-channel-change-accepted: a server that never refuses a
+    // channel change answers NFS4_OK and records the deviation; FORE on a
+    // connection carrying both changes nothing.
+    run bindConnChannelChangeDevTest =
+        bootRun
+            .expect(evalCompound(fs, sdb, MINOR,
+                        caps.with("devs",
+                                  Set("G4-bindconn-channel-change-accepted")),
+                        tag, [ bind(0, 1) ]).status == OK)
+            .expect(evalCompound(fs, sdb, MINOR,
+                        caps.with("devs",
+                                  Set("G4-bindconn-channel-change-accepted")),
+                        tag, [ bind(0, 1) ]).sdb2 == sdb)
+            .expect(evalCompound(fs, sdb, MINOR,
+                        caps.with("devs",
+                                  Set("G4-bindconn-channel-change-accepted")),
+                        tag, [ bind(0, 2) ]).devHits ==
+                    Set("G4-bindconn-channel-change-accepted"))
+            .expect(evalCompound(fs, sdb, MINOR,
+                        caps.with("devs",
+                                  Set("G4-bindconn-channel-change-accepted")),
+                        tag, [ bind(0, 3) ]).devHits == Set())
+
     run reclaimCompleteTest =
         bootRun
             .then(runC([ seq0(1), RReclaimComplete ]))
