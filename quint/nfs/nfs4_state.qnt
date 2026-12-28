@@ -69,6 +69,13 @@ module nfs4state {
     // cached records whether the reply was cached (sa_cachethis).
     type Slot = { seq: int, reqTag: int, cached: bool }
 
+    // backChan: the connection that carried CREATE_SESSION is associated
+    // with the back channel as well as the fore channel -- the CREATE_SESSION
+    // flag CONN_BACK_CHAN, or a later BIND_CONN_TO_SESSION that widened the
+    // association.  That connection is the only one the model knows of: a
+    // replay sends the session's CREATE_SESSION, SEQUENCEs and
+    // BIND_CONN_TO_SESSIONs over the one connection of the session's client,
+    // so it is never back-only and never unassociated.
     type Session = {
         client: ClientId,
         slots: List[Slot],

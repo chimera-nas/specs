@@ -40,7 +40,9 @@
     "G4-verify-wide-trivial-match",
     "G4-setattr-share-denied",
     "G4-exchange-id-no-confirmed-r",
-    "G4-bindconn-direction-accepted"
+    "G4-bindconn-direction-accepted",
+    // ganesha never refuses a change to a connection's channels.
+    "G4-bindconn-channel-change-accepted"
   ],
 
   "tolerances": {

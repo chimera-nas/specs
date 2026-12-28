@@ -6,6 +6,7 @@
   "deviationsOff": [
     "G4-exchange-id-no-confirmed-r",
     "G4-bindconn-direction-accepted",
+    "G4-bindconn-channel-change-accepted",
     // No sessions at 4.0: a compound cannot be outside one, and
     // BIND_CONN_TO_SESSION is answered NFS4ERR_OP_ILLEGAL before the
     // solo-only rule can apply -- so neither shape refusal exists here.

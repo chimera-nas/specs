@@ -1308,6 +1308,38 @@ module nfs4ops {
     // predicts the status only: the reply's direction and rdma flag are a
     // deterministic function of the argument, and comparing them needs a
     // comparator arm this cluster leaves to a follow-on.
+    //
+    // The connection is the session's own, which CREATE_SESSION associated
+    // already (see Session.backChan): fore only, or fore and back.  On a
+    // connection already associated with the session the op changes nothing
+    // unless the client demands a different set of channels, which is
+    // NFS4ERR_INVAL (RFC 8881 18.34.3).  The rule is Linux nfsd's
+    // (nfsd4_match_existing_connection): a request equal to the association
+    // is accepted, FORE_OR_BOTH on a connection that has the fore channel is
+    // accepted and adds the back channel, BACK_OR_BOTH on one that has the
+    // back channel is accepted, and everything else -- FORE or BACK on a
+    // connection bound to both, BACK or BACK_OR_BOTH on a fore-only one -- is
+    // NFS4ERR_INVAL.
+    pure def bindConnChannelsOk(backChan: bool, dir: int): bool = {
+        val cur = if (backChan) 3 else 1
+        dir == cur or (dir == 3 and cur != 2) or (dir == 7 and cur != 1)
+    }
+
+    // A bind that leaves the connection on the back channel gives the client
+    // a callback path, as CREATE_SESSION's flag does.
+    pure def bindConnWiden(a: Acc, ar: { sess: SessId, dir: int }): Acc =
+        if (ar.dir == 1) a
+        else {
+            val cid = a.sdb.sessions.get(ar.sess).client
+            a.with("sdb", a.sdb
+                .with("sessions", a.sdb.sessions.setBy(ar.sess,
+                    s => s.with("backChan", true)))
+                .with("clients", if (a.sdb.clients.keys().contains(cid))
+                                     a.sdb.clients.setBy(cid,
+                                         c => c.with("cbUp", true))
+                                 else a.sdb.clients))
+        }
+
     pure def opBindConnToSession(a: Acc, ar: { sess: SessId, dir: int }): Acc =
         if (a.minor == 0) emit(a, SBindConnToSession({ st: E_OP_ILLEGAL }))
         else if (not(a.seqDone) and a.nOps > 1)
@@ -1325,7 +1357,17 @@ module nfs4ops {
                 emit(hitDev(a, "G4-bindconn-direction-accepted"),
                      SBindConnToSession({ st: OK }))
             else emit(a, SBindConnToSession({ st: E_INVAL }))
-        else emit(a, SBindConnToSession({ st: OK }))
+        // G4-bindconn-channel-change-accepted: NFS-Ganesha never refuses a
+        // change to the connection's channels; it answers NFS4_OK and binds
+        // the back channel for any direction but FORE.
+        else if (not(bindConnChannelsOk(
+                     a.sdb.sessions.get(ar.sess).backChan, ar.dir)))
+            if (hasDev(a.caps, "G4-bindconn-channel-change-accepted"))
+                emit(bindConnWiden(hitDev(a,
+                         "G4-bindconn-channel-change-accepted"), ar),
+                     SBindConnToSession({ st: OK }))
+            else emit(a, SBindConnToSession({ st: E_INVAL }))
+        else emit(bindConnWiden(a, ar), SBindConnToSession({ st: OK }))
 
     // SECINFO (RFC 7530 16.31 / RFC 8881 18.29): reports which security
     // flavors may be used for `name` in the current directory.  The model

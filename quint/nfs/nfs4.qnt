@@ -973,7 +973,10 @@ module nfs4 {
     // normal form, which reaches the bind path and the INVAL direction arm),
     // and paired with a second op and no SEQUENCE, which must answer
     // NFS4ERR_NOT_ONLY_OP.  Direction 5 is not a channel_dir_from_client4
-    // value (the valid ones are 1/2/3/7), so it drives the INVAL arm.
+    // value (the valid ones are 1/2/3/7), so it drives the INVAL arm.  The
+    // bind goes over the session's own connection, which its CREATE_SESSION
+    // bound to both channels, so FORE and BACK drive the changed-channels
+    // INVAL arm and the _OR_BOTH pair the no-change NFS4_OK one.
     // Compound-position rules for the session-management ops (RFC 8881
     // 18.35.3 / 18.36.3 / 18.37.3 / 18.50.3).  EXCHANGE_ID and CREATE_SESSION
     // become ordinary operations once a SEQUENCE is present; DESTROY_SESSION

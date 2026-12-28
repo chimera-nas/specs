@@ -31,7 +31,8 @@
     // walk re-identifies a confirmed client (EXCHANGE_ID, new verifier) in
     // two of its traces, and ganesha answers without EXCHGID4_FLAG_CONFIRMED_R
     // here as everywhere else.
-    "G4-bindconn-direction-accepted"
+    "G4-bindconn-direction-accepted",
+    "G4-bindconn-channel-change-accepted"
   ],
 
   "batches": [
